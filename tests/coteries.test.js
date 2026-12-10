@@ -678,4 +678,26 @@ describe('PUT /api/coteries/:id', () => {
     expect(res.statusCode).toBe(400);
     expect(JSON.parse(res.body).error).toMatch(/cannot be reduced/i);
   });
+
+  it('saves roster and rules together, judging the rules by the submitted roster', async () => {
+    const created = await post('/api/coteries', members[0].cookie, legalPayload({ name: `Roster ${Date.now()}` }));
+    const id = JSON.parse(created.body).coterie.id;
+    const four = [...members, outsider].map((m) => ({ user_id: m.user.id }));
+
+    // The 4th member's pool dot pays for Lien 2; the stored roster is only 3.
+    const ok = await put(`/api/coteries/${id}`, members[0].cookie, {
+      members: four, traits: { chasse: 2, lien: 2, portillon: 0 },
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(JSON.parse(ok.body).members).toHaveLength(4);
+
+    // A failing save leaves the stored roster untouched (one transaction).
+    const bad = await put(`/api/coteries/${id}`, members[0].cookie, {
+      members: members.slice(0, 3).map((m) => ({ user_id: m.user.id })),
+      traits: { chasse: 2, lien: 5, portillon: 0 },
+    });
+    expect(bad.statusCode).toBe(400);
+    const [rows] = await pool.query('SELECT 1 FROM coterie_members WHERE coterie_id=?', [id]);
+    expect(rows).toHaveLength(4);
+  });
 });

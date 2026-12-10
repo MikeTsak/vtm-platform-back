@@ -182,11 +182,13 @@ module.exports = async function (fastify, opts) {
   // Resolves [{user_id, display_name}] from the client into rows that carry a
   // real character_id, and rejects users who have no character at all — a
   // coterie is a group of characters, not of accounts.
-  async function resolveMembers(members) {
+  async function resolveMembers(members, conn) {
     const ids = [...new Set((members || []).map((m) => Number(m.user_id)).filter(Number.isFinite))];
     if (!ids.length) return { rows: [], missing: [] };
 
-    const [chars] = await pool.query(
+    // Pass the caller's conn when it already holds one: awaiting the pool
+    // while holding a connection can deadlock under load.
+    const [chars] = await (conn || pool).query(
       `SELECT c.id, c.user_id, c.name
          FROM characters c
          JOIN (SELECT user_id, MIN(id) AS id FROM characters WHERE user_id IN (?) GROUP BY user_id) p
@@ -204,6 +206,30 @@ module.exports = async function (fastify, opts) {
       rows.push([id, ch.id, (supplied && supplied.display_name) || ch.name || null]);
     }
     return { rows, missing };
+  }
+
+  // Replaces a coterie's roster inside the caller's transaction, logs who left,
+  // and wakes a dormant coterie. Shared by PUT (rules + roster in one commit)
+  // and /members/set. `rows` come from resolveMembers().
+  async function applyRoster(conn, id, rows, before) {
+    await conn.query('DELETE FROM coterie_members WHERE coterie_id=?', [id]);
+    await conn.query(
+      'INSERT INTO coterie_members (coterie_id, user_id, character_id, display_name) VALUES ?',
+      [rows.map((r) => [id, r[0], r[1], r[2]])]
+    );
+    const removed = before.filter((b) => !rows.some((r) => r[0] === b.user_id));
+    for (const b of removed) {
+      const remName = b.character_name || 'A character';
+      await conn.query(
+        `INSERT INTO coterie_xp_log
+          (coterie_id, user_id, character_id, kind, target_type, target_name, note)
+         VALUES (?, ?, ?, 'member_left', 'member', ?, ?)`,
+        [id, b.user_id, b.character_id || null, remName, `${remName} left the coterie`]
+      );
+    }
+    // At least MIN_MEMBERS by now: wakes a dormant coterie.
+    await lifecycle.syncFloor(conn, id);
+    return removed;
   }
 
   /* ================================================================ *
@@ -530,6 +556,28 @@ module.exports = async function (fastify, opts) {
       const body = req.body || {};
       const members = await loadMembers(conn, id);
 
+      // The builder saves roster + rules together (PUT, then /members/set), so
+      // the rules must be judged against the roster being submitted, not the
+      // stored one — otherwise adding the 3rd member fails "currently 2".
+      let memberCount = members.length;
+      let newRoster = null;
+      if (Array.isArray(body.members)) {
+        if (!admin && !body.members.some((m) => Number(m.user_id) === Number(req.user.id))) {
+          await conn.rollback();
+          return reply.status(403).send({ error: 'You must include yourself in the coterie' });
+        }
+        const { rows, missing } = await resolveMembers(body.members, conn);
+        if (missing.length) {
+          await conn.rollback();
+          return reply.status(400).send({
+            error: 'Every member needs a character sheet before joining a coterie.',
+            missing_user_ids: missing,
+          });
+        }
+        newRoster = rows;
+        memberCount = rows.length;
+      }
+
       // Only an ST may flip the override; members inherit whatever is set.
       const rulesOverride = admin && body.rules_override !== undefined
         ? !!body.rules_override
@@ -568,7 +616,7 @@ module.exports = async function (fastify, opts) {
 
       const merged = {
         name: body.name !== undefined ? body.name : existing.name,
-        memberCount: members.length,
+        memberCount,
         pointsPerMember: body.points_per_member !== undefined
           ? body.points_per_member : existing.points_per_member,
         bonusPoints: requestedBonus,
@@ -670,12 +718,24 @@ module.exports = async function (fastify, opts) {
         );
       }
 
+      // Rules and roster commit together: a failed save can never leave the
+      // stored roster out of step with what the builder showed.
+      const removedMembers = newRoster ? await applyRoster(conn, id, newRoster, members) : [];
+
       await conn.commit();
 
+      if (removedMembers.length) {
+        log.adm('Coterie members removed', {
+          coterie_id: id, by_user_id: req.user.id,
+          removed: removedMembers.map((b) => b.character_name || b.user_id),
+        });
+      }
+
       const [[row]] = await conn.query('SELECT * FROM coteries WHERE id=?', [id]);
+      const finalMembers = newRoster ? await loadMembers(conn, id) : members;
       reply.send({
-        coterie: presentCoterie(row, members),
-        members,
+        coterie: presentCoterie(row, finalMembers),
+        members: finalMembers,
         warnings: check.warnings,
       });
     } catch (e) {
@@ -715,27 +775,11 @@ module.exports = async function (fastify, opts) {
 
       const before = await loadMembers(null, id);
 
+      let removedMembers;
       const conn = await pool.getConnection();
       try {
         await conn.beginTransaction();
-        await conn.query('DELETE FROM coterie_members WHERE coterie_id=?', [id]);
-        await conn.query(
-          'INSERT INTO coterie_members (coterie_id, user_id, character_id, display_name) VALUES ?',
-          [rows.map((r) => [id, r[0], r[1], r[2]])]
-        );
-        const removedMembers = before.filter((b) => !rows.some((r) => r[0] === b.user_id));
-        for (const b of removedMembers) {
-          const remName = b.character_name || 'A character';
-          await conn.query(
-            `INSERT INTO coterie_xp_log
-              (coterie_id, user_id, character_id, kind, target_type, target_name, note)
-             VALUES (?, ?, ?, 'member_left', 'member', ?, ?)`,
-            [id, b.user_id, b.character_id || null, remName, `${remName} left the coterie`]
-          );
-        }
-        // At least MIN_MEMBERS by now: wakes a dormant coterie.
-        await lifecycle.syncFloor(conn, id);
-
+        removedMembers = await applyRoster(conn, id, rows, before);
         await conn.commit();
       } catch (e) {
         await conn.rollback();
@@ -746,9 +790,7 @@ module.exports = async function (fastify, opts) {
 
       // Membership changes shift the coterie pool, so they are worth a trace
       // even though any member is allowed to make them.
-      const removed = before
-        .filter((b) => !rows.some((r) => r[0] === b.user_id))
-        .map((b) => b.character_name || b.user_id);
+      const removed = removedMembers.map((b) => b.character_name || b.user_id);
       if (removed.length) {
         log.adm('Coterie members removed', {
           coterie_id: id, by_user_id: req.user.id, removed,

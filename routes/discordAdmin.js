@@ -15,7 +15,7 @@ const { getAiBudgetStatus } = require('../utils/aiBudget');
 
 const KNOWN_EMOJI_KEYS = [
   'outlet_alpha', 'outlet_alter', 'outlet_ert', 'outlet_gossip',
-  'outlet_kathimerini', 'outlet_mega', 'outlet_opentv', 'outlet_skai',
+  'outlet_kathimerini', 'outlet_luben', 'outlet_mega', 'outlet_opentv', 'outlet_skai',
   'item_rumor'
 ];
 

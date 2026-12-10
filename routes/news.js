@@ -7,7 +7,7 @@ const { getSetting } = require('../utils/settings');
 const { getAppBase } = require('../utils/appBase');
 const { hasNonEmptyBlob, isCdnUrlReachable, deleteCdnAsset } = require('../utils/cdnMedia');
 const { sanitizeRichText } = require('../utils/sanitize');
-const { xmlEscape, getAuthorSignature, isVideoUrl, resolveMediaUrl, redactNewsAuthor, broadcastNewsEntry, editableUntil, NEWS_AUTHOR_COLUMNS, NEWS_AUTHOR_JOINS } = require('../services/news');
+const { xmlEscape, getAuthorSignature, isVideoUrl, resolveMediaUrl, redactNewsAuthor, broadcastNewsEntry, editableUntil, buildNewsOgHtml, NEWS_AUTHOR_COLUMNS, NEWS_AUTHOR_JOINS } = require('../services/news');
 
 const guards = require('../services/guards');
 module.exports = async function (fastify, opts) {
@@ -78,6 +78,42 @@ module.exports = async function (fastify, opts) {
     } catch (e) {
       log.err('Fetch public article failed', { message: e.message });
       reply.status(500).send({ error: 'Failed to load article' });
+    }
+  });
+
+  // GET /api/news/og/:id - Server-rendered Open Graph HTML for social/Discord link previews
+  fastify.get('/api/news/og/:id', async (req, reply) => {
+    try {
+      const id = Number(req.params.id);
+      const appBase = getAppBase(req);
+      if (!Number.isInteger(id) || id <= 0) {
+        reply.header('Content-Type', 'text/html; charset=utf-8');
+        return reply.status(404).send('<!DOCTYPE html><html><head><title>Not Found</title></head><body>Not found</body></html>');
+      }
+
+      const [rows] = await pool.query(
+        `SELECT id, type, theme, title, subtitle, body, journalist_name, media_url, created_at, published_at
+         FROM news_entries
+         WHERE id = ? AND type IN ('news', 'announcement') AND theme != 'RUMOR' AND is_private = 0
+         LIMIT 1`,
+        [id]
+      );
+
+      if (rows.length === 0) {
+        reply.header('Content-Type', 'text/html; charset=utf-8');
+        return reply.status(404).send('<!DOCTYPE html><html><head><title>Article Not Found</title></head><body>Article not found</body></html>');
+      }
+
+      const row = rows[0];
+      const mediaUrl = await resolveMediaUrl(row.media_url, appBase, pool);
+      const html = buildNewsOgHtml(row, { appBase, mediaUrl });
+
+      reply.header('Content-Type', 'text/html; charset=utf-8');
+      reply.header('Cache-Control', 'public, max-age=300');
+      return reply.send(html);
+    } catch (e) {
+      log.err('Render news OG preview failed', { message: e.message });
+      return reply.status(500).send('Failed to load preview');
     }
   });
 

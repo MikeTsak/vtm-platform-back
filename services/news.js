@@ -2,6 +2,7 @@
 //
 // Helpers shared by the news and rumour routes.
 
+const cheerio = require('cheerio');
 const discord = require('./discord');
 const { characterAtSql } = require('./characterRetirement');
 const { getSetting } = require('../utils/settings');
@@ -9,6 +10,19 @@ const { getSetting } = require('../utils/settings');
 const XML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&apos;', '"': '&quot;' };
 
 const xmlEscape = (str) => String(str).replace(/[&<>'"]/g, (c) => XML_ENTITIES[c]);
+
+const OUTLET_NAMES = {
+  ERT: 'ERT News',
+  SKAI: 'SKAI.gr',
+  ALPHA: 'Alpha News',
+  MEGA: 'Mega Gegonota',
+  KATHIMERINI: 'Kathimerini',
+  GOSSIP: 'Gossip-tv',
+  OPENTV: 'Open TV',
+  ALTER: 'Alter Channel',
+  LUBEN: 'Luben',
+  ANT1: 'ANT1 News',
+};
 
 // Author identity columns for a news_entries row aliased `n`; pair with
 // NEWS_AUTHOR_JOINS. A decree an admin issued as an NPC (n.npc_id) wears that
@@ -159,17 +173,12 @@ async function broadcastNewsEntry(entry, options = {}) {
   if (subtitle) broadcast += `*${subtitle}*\n`;
 
   if (!isAnnouncement) {
-    const outletNames = {
-      'ERT': 'ERT News', 'SKAI': 'SKAI.gr', 'ALPHA': 'Alpha News',
-      'MEGA': 'Mega Gegonota', 'KATHIMERINI': 'Kathimerini',
-      'GOSSIP': 'Gossip-tv', 'OPENTV': 'Open TV', 'ALTER': 'Alter Channel'
-    };
     const outletEmojiKeys = {
       'ERT': 'outlet_ert', 'SKAI': 'outlet_skai', 'ALPHA': 'outlet_alpha',
       'MEGA': 'outlet_mega', 'KATHIMERINI': 'outlet_kathimerini',
-      'GOSSIP': 'outlet_gossip', 'OPENTV': 'outlet_opentv', 'ALTER': 'outlet_alter'
+      'GOSSIP': 'outlet_gossip', 'OPENTV': 'outlet_opentv', 'ALTER': 'outlet_alter', 'LUBEN': 'outlet_luben'
     };
-    const sourceName = outletNames[theme] || theme || 'Unknown';
+    const sourceName = OUTLET_NAMES[theme] || theme || 'Unknown';
     let emojiTag = '';
     try {
       const emojiIdsRaw = await getSetting('discord_emoji_ids', '{}');
@@ -220,8 +229,68 @@ function editableUntil(row, user, now = Date.now()) {
   return Number.isFinite(until) && until > now ? new Date(until).toISOString() : null;
 }
 
+function buildNewsOgHtml(row, { appBase = 'https://portal.attlarp.gr', mediaUrl = null } = {}) {
+  const base = String(appBase || 'https://portal.attlarp.gr').replace(/\/$/, '');
+  const isAnnouncement = row.type === 'announcement';
+  const canonicalUrl = isAnnouncement
+    ? `${base}/court/announcements/${row.id}`
+    : `${base}/news/${row.id}`;
+  const siteName = isAnnouncement
+    ? 'Athens Through Time Court'
+    : (OUTLET_NAMES[row.theme] || row.theme || 'Erebus Portal');
+
+  const rawDesc = row.subtitle && String(row.subtitle).trim()
+    ? String(row.subtitle)
+    : cheerio.load(String(row.body || '')).text();
+  const cleanDesc = rawDesc.replace(/\s+/g, ' ').trim();
+  const description = cleanDesc.length > 200
+    ? `${cleanDesc.slice(0, 197).trimEnd()}...`
+    : (cleanDesc || 'Athens Through Time News');
+
+  const hasArticleImage = Boolean(mediaUrl && !isVideoUrl(mediaUrl));
+  const imageUrl = hasArticleImage ? mediaUrl : `${base}/img/ATT-logo(1).webp`;
+  const twitterCard = hasArticleImage ? 'summary_large_image' : 'summary';
+
+  const publishedAt = row.published_at || row.created_at;
+  const publishedIso = publishedAt ? new Date(publishedAt).toISOString() : '';
+
+  const eTitle = xmlEscape(row.title || siteName);
+  const eSite = xmlEscape(siteName);
+  const eDesc = xmlEscape(description);
+  const eUrl = xmlEscape(canonicalUrl);
+  const eImg = xmlEscape(imageUrl);
+
+  return `<!DOCTYPE html>
+<html lang="el">
+<head>
+  <meta charset="utf-8" />
+  <title>${eTitle} : ${eSite}</title>
+  <link rel="canonical" href="${eUrl}" />
+  <meta name="description" content="${eDesc}" />
+  <meta name="theme-color" content="#8a0f1a" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="${eSite}" />
+  <meta property="og:title" content="${eTitle}" />
+  <meta property="og:description" content="${eDesc}" />
+  <meta property="og:url" content="${eUrl}" />
+  <meta property="og:image" content="${eImg}" />
+  ${!isAnnouncement && row.journalist_name ? `<meta name="author" content="${xmlEscape(row.journalist_name)}" />` : ''}
+  ${publishedIso ? `<meta property="article:published_time" content="${xmlEscape(publishedIso)}" />` : ''}
+  <meta name="twitter:card" content="${twitterCard}" />
+  <meta name="twitter:title" content="${eTitle}" />
+  <meta name="twitter:description" content="${eDesc}" />
+  <meta name="twitter:image" content="${eImg}" />
+  <meta http-equiv="refresh" content="0;url=${eUrl}" />
+</head>
+<body>
+  <p><a href="${eUrl}">${eTitle}</a></p>
+</body>
+</html>`;
+}
+
 module.exports = {
   EDIT_WINDOW_MS,
+  OUTLET_NAMES,
   editableUntil,
   xmlEscape,
   getAuthorSignature,
@@ -229,6 +298,7 @@ module.exports = {
   resolveMediaUrl,
   redactNewsAuthor,
   broadcastNewsEntry,
+  buildNewsOgHtml,
   NEWS_AUTHOR_COLUMNS,
   NEWS_AUTHOR_JOINS
 };
