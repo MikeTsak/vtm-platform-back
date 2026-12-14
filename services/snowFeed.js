@@ -114,7 +114,7 @@ async function buildFeed(pool, { season, charId }, nowMs = Date.now()) {
   const lines = [];
   const [players] = await pool.query(
     `SELECT g.character_id, g.total, g.tick_ms, g.stats, c.name, c.clan
-       FROM snow_game g JOIN characters c ON c.id = g.character_id
+       FROM snow_game g JOIN ${game.CHARS_SQL} c ON c.id = g.character_id
       WHERE g.season = ? AND ${game.activeSql()} AND (g.last_golden_at IS NOT NULL OR g.total > 0)`,
     [season]
   );
@@ -175,7 +175,7 @@ async function buildFeed(pool, { season, charId }, nowMs = Date.now()) {
   const day = game.athens(nowMs);
   const dayStartUtc = new Date(day.dayStart).toISOString().slice(0, 13).replace('T', ' ') + ':00:00';
   const [[today]] = await pool.query(
-    `SELECT SUM(a.snow) AS snow, SUM(a.clicks) AS clicks FROM snow_activity a JOIN characters c ON c.id = a.character_id
+    `SELECT SUM(a.snow) AS snow, SUM(a.clicks) AS clicks FROM snow_activity a JOIN ${game.CHARS_SQL} c ON c.id = a.character_id
       WHERE a.season = ? AND a.hour_utc >= ? AND ${game.activeSql()}`,
     [season, dayStartUtc]
   );

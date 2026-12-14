@@ -30,7 +30,7 @@ async function buildSnowStats(pool, now = new Date()) {
   const [rows] = await pool.query(
     `SELECT g.total, g.balance, g.tool, g.helpers, g.upgrades, g.achievements, g.stats, g.prestige, g.perks,
             (g.last_golden_at IS NOT NULL) AS unlocked, g.character_id, c.user_id, c.name, c.clan
-       FROM snow_game g JOIN characters c ON c.id = g.character_id
+       FROM snow_game g JOIN ${game.CHARS_SQL} c ON c.id = g.character_id
       WHERE g.season = ? AND ${game.activeSql()} AND (g.last_golden_at IS NOT NULL OR g.total > 0)`,
     [season]
   );
@@ -41,7 +41,7 @@ async function buildSnowStats(pool, now = new Date()) {
     return {
       id: r.character_id,
       // players show their avatar (user), never a clan logo: clan logos are for the clan rows only
-      c: { name: r.name, clan: null, user: r.user_id || null },
+      c: { name: r.name, clan: null, user: r.user_id > 0 ? r.user_id : null },
       clan: r.clan || null,
       unlocked: !!r.unlocked,
       total: Number(r.total) || 0,
@@ -133,6 +133,9 @@ async function buildSnowStats(pool, now = new Date()) {
   const suns = players.map((p) => ({ c: p.c, n: p.helpers.sun || 0 })).filter((e) => e.n).sort((a, b) => b.n - a.n);
   const champ = ranked('total');
 
+  // Mike's Casino (migration 0098): every bet, every poker seat, every hand
+  const casino = await casinoCards(pool, season, byId, award);
+
   const sections = [
     section('season', `Χειμώνας ${season}`, 'fa-moon', [
       hero('snow.total', 'Χιόνι που φτυαρίστηκε στην Αθήνα', big(sum('total')),
@@ -196,9 +199,85 @@ async function buildSnowStats(pool, now = new Date()) {
       bars('snow.tools', 'What everyone shovels with', toolRows, 'players'),
       list('snow.badges', 'Rarest badges anyone has', badgeRows),
     ]),
-  ].filter((sec) => sec.cards.length);
+    casino,
+  ].filter((sec) => sec?.cards.length);
 
   return { season, season_ends: ends.toISOString(), period_label: `Season ${season} · ${DAY.format(new Date())}`, players: players.length, sections };
+}
+
+const GAME_NAME = { blackjack: 'Blackjack', roulette: 'Roulette', wheel: 'The Wheel', poker: 'Poker', rouse: 'Rouse' };
+const gameName = (g) => (g.startsWith('slots') ? 'Slots' : GAME_NAME[g] || g);
+
+async function casinoCards(pool, season, byId, award) {
+  const [bets] = await pool.query(
+    `SELECT character_id, game, stake, payout, net FROM snow_casino_bets WHERE season = ?`, [season]);
+  const [seats] = await pool.query(
+    `SELECT character_id, hands, TIMESTAMPDIFF(SECOND, sat_at, COALESCE(left_at, UTC_TIMESTAMP(3))) AS secs
+       FROM snow_poker_sessions WHERE season = ?`, [season]);
+  const [hands] = await pool.query(
+    `SELECT pot, winners, TIMESTAMPDIFF(SECOND, started_at, ended_at) AS secs FROM snow_poker_hands WHERE season = ?`, [season]);
+  if (!bets.length && !seats.length) return null;
+
+  // per visible character; the house totals count everyone (admin practice saves too)
+  const per = new Map();
+  const me = (id) => { const p = byId.get(id); if (!p) return null; if (!per.has(id)) per.set(id, { c: p.c, staked: 0, net: 0, bets: 0, best: 0, worst: 0, poker_s: 0, longest: 0, pots: 0, potsWon: 0 }); return per.get(id); };
+  const games = new Map();
+  let staked = 0, net = 0;
+  for (const b of bets) {
+    const stake = Number(b.stake) || 0, n = Number(b.net) || 0;
+    staked += stake; net += n;
+    const g = gameName(b.game);
+    const gm = games.get(g) || { staked: 0, n: 0 };
+    gm.staked += stake; gm.n++; games.set(g, gm);
+    const p = me(b.character_id);
+    if (!p) continue;
+    p.staked += stake; p.net += n; p.bets++;
+    p.best = Math.max(p.best, n); p.worst = Math.min(p.worst, n);
+  }
+  let pokerSecs = 0;
+  for (const s of seats) {
+    const secs = Number(s.secs) || 0;
+    pokerSecs += secs;
+    const p = me(s.character_id);
+    if (p) { p.poker_s += secs; p.longest = Math.max(p.longest, secs); }
+  }
+  let biggestPot = 0, handSecs = 0;
+  for (const h of hands) {
+    biggestPot = Math.max(biggestPot, Number(h.pot) || 0);
+    handSecs += Number(h.secs) || 0;
+    let ws = [];
+    try { ws = JSON.parse(h.winners) || []; } catch { /* a bad row only loses its pot */ }
+    for (const w of ws) { const p = me(w.c); if (p) { p.potsWon++; p.pots = Math.max(p.pots, Number(w.amount) || 0); } }
+  }
+
+  const all = [...per.values()];
+  const rank = (k, sign = 1) => all.filter((p) => sign * p[k] > 0).sort((a, b) => sign * (b[k] - a[k])).map((p) => ({ c: p.c, n: p[k] }));
+  const gamers = new Set(bets.map((b) => b.character_id));
+  return section('casino', "Mike's Casino", 'fa-dice', [
+    hero('snow.casino.staked', 'Χιόνι που παίχτηκε στο καζίνο', big(staked),
+      net >= 0 ? `the players are up ${big(net)}. Handro is furious.` : `the house kept ${big(-net)}. Mike says thank you.`),
+    tiles('snow.casino.tiles', 'At the tables', [
+      { label: 'Bets placed', value: num(bets.length) },
+      { label: 'Gamblers', value: num(gamers.size) },
+      { label: 'Poker hands dealt', value: num(hands.length), sub: hands.length ? `${Math.round(handSecs / hands.length)} s a hand` : null },
+      { label: 'Poker seats taken', value: num(seats.length), sub: seats.length ? `${hours(pokerSecs / seats.length)} a sitting` : null },
+      { label: 'Time at the poker tables', value: hours(pokerSecs) },
+      { label: 'Biggest pot', value: big(biggestPot) },
+    ]),
+    award('snow.casino.a.gambler', 'Biggest gambler', 'fa-dice', rank('staked'), (n) => `${big(n)} snow on the felt`),
+    award('snow.casino.a.winner', 'Broke the bank', 'fa-crown', rank('net'), (n) => `up ${big(n)}. Handro wants a word.`),
+    award('snow.casino.a.loser', 'The house thanks you', 'fa-droplet', rank('net', -1), (n) => `down ${big(-n)}. Mike's birthday present.`),
+    award('snow.casino.a.hit', 'Biggest single win', 'fa-star', rank('best'), (n) => `+${big(n)} in one go`),
+    award('snow.casino.a.ouch', 'Most painful single bet', 'fa-triangle-exclamation', rank('worst', -1), (n) => `${big(-n)} gone in one go`),
+    award('snow.casino.a.regular', 'Lives at the casino', 'fa-clock', rank('bets'), (n) => `${num(n)} bets`),
+    award('snow.casino.a.shark', 'Poker shark', 'fa-chess-rook', rank('potsWon'), (n) => `${num(n)} pots won`),
+    award('snow.casino.a.pot', 'Biggest pot taken', 'fa-burst', rank('pots'), (n) => `${big(n)} in one hand`),
+    award('snow.casino.a.marathon', 'Longest sitting', 'fa-clock', rank('longest'), (n) => `${hours(n)} at one poker table`),
+    bars('snow.casino.games', 'Bets per game', [...games].sort((a, b) => b[1].n - a[1].n).map(([label, g]) => ({ label, value: g.n })), 'bets'),
+    bars('snow.casino.wagered', 'Who wagered the most', rank('staked').slice(0, 15).map((e) => ({ label: e.c.name, user: e.c.user, value: e.n })), 'snow'),
+    list('snow.casino.net', 'Up and down', all.filter((p) => p.net).sort((a, b) => b.net - a.net).slice(0, 15)
+      .map((p) => ({ name: p.c.name, user: p.c.user, value: `${p.net >= 0 ? '+' : '-'}${big(Math.abs(p.net))}` }))),
+  ]);
 }
 
 module.exports = { buildSnowStats };

@@ -416,6 +416,14 @@ function notePlay(s, nowMs) {
 // someone, not hidden, dead, gone, exiled, missing or called away. SQL for alias `a`.
 // Admin snow never counts anywhere (user 12-15): a character owned by an admin
 // is left out of every board, total, goal, feed and name list, like a hidden one.
+// One Storyteller plays in the open as an NPC (user 12-14, deliberately hardcoded,
+// not a system): the admin "ST Kikos" is Θύμιος Ραντζαίος, Toreador. He has no
+// characters row, so the snow queries read CHARS_SQL, the characters plus his
+// one fixed row (user_id -1: no such user, so he passes the not-admin check and
+// never shows anyone's avatar). Remove both lines to take him off the boards.
+const THYMIOS = { id: -1000006, name: 'Θύμιος Ραντζαίος', clan: 'Toreador', st: 'ST Kikos' };
+const CHARS_SQL = `(SELECT id, name, clan, user_id, is_hidden, is_deceased, is_left, is_exiled, is_missing, is_called, retired_user_id FROM characters
+  UNION ALL SELECT ${THYMIOS.id}, '${THYMIOS.name}', '${THYMIOS.clan}', -1, 0, 0, 0, 0, 0, 0, NULL)`;
 const notAdminSql = (a = 'c') => `NOT EXISTS (SELECT 1 FROM users snow_au WHERE snow_au.id = ${a}.user_id AND snow_au.role = 'admin')`;
 const activeSql = (a = 'c') => `${a}.user_id IS NOT NULL AND COALESCE(${a}.is_hidden, 0) = 0 AND COALESCE(${a}.is_deceased, 0) = 0
   AND COALESCE(${a}.is_left, 0) = 0 AND COALESCE(${a}.is_exiled, 0) = 0 AND COALESCE(${a}.is_missing, 0) = 0 AND COALESCE(${a}.is_called, 0) = 0
@@ -447,5 +455,5 @@ module.exports = {
   BREACH_HALT_SECS, PRESTIGE_UNIT, PRESTIGE_BONUS, PERKS, PERK_BY_ID, hasPerk, offlineCap, startTool, prestigeNeed, repairPotency, noteNight, GIFT_MAX_SHARE, GIFT_MIN, GIFT_TAX, GIFT_COOLDOWN_SECS, HUNTER_TITHE, EVENT_MULT,
   toolAt, nextToolPrice, parseHelpers, parseList, parseStats, stat, bump, helperPrice, helperMult, prestigeFor, mult,
   perSec, perClick, buffActive, beastActive, halted, factorAt, eventDay, athens, produced, allowedClicks, hungerNow, feedHunger,
-  rollGolden, rollHunter, adventToday, adventPresent, checkAchievements, SECRET_IDS, LIVE, LIVE_MAX_MIN, STORM_MULT, RAIN_COOLDOWN_SECS, RAIN_LUCKY_SHARE, GOBLIN_CAP, GOBLIN_GAP_MS, GOBLIN_SECS, GOBLIN_MIN, liveActive, parseLive, secretCount, bloodBonus, seasonKey, seasonEnd, seasonOpen, seasonFinished, notePlay, activeSql, notAdminSql,
+  rollGolden, rollHunter, adventToday, adventPresent, checkAchievements, SECRET_IDS, LIVE, LIVE_MAX_MIN, STORM_MULT, RAIN_COOLDOWN_SECS, RAIN_LUCKY_SHARE, GOBLIN_CAP, GOBLIN_GAP_MS, GOBLIN_SECS, GOBLIN_MIN, liveActive, parseLive, secretCount, bloodBonus, seasonKey, seasonEnd, seasonOpen, seasonFinished, notePlay, activeSql, notAdminSql, THYMIOS, CHARS_SQL,
 };
