@@ -63,7 +63,6 @@ describe('hunts per cycle', () => {
     const status = JSON.parse((await req('GET', '/api/feeding/status', ana)).body);
     expect(status.huntsUsed).toBe(3);
     expect(status.fed).toBe(true);
-    expect(status.huntingOpen).toBe(true);
     const roll = await req('POST', '/api/feeding/roll', ana, { division: 39, poolIndex: 0 });
     expect(roll.statusCode).toBe(409);
     await pool.query('DELETE FROM feedings');

@@ -34,6 +34,7 @@ const ROUTE_MODULES = [
 
   { name: 'system', path: './system' },
   { name: 'banner', path: './banner' },
+  { name: 'snow', path: './snow' },
   { name: 'maintenance', path: './maintenance' },
   { name: 'clans', path: './clans' },
   { name: 'ntfy', path: './ntfy' },

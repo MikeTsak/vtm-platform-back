@@ -164,6 +164,7 @@ function buildTestApp(pool) {
     sharp: null,
   });
   app.register(require('../../routes/xp'), { pool, log: testLog, authRequired, requireAdmin });
+  app.register(require('../../routes/snow'), { pool, log: testLog, authRequired, requireAdmin });
   app.register(require('../../routes/adminCharacters'), { pool, log: testLog, authRequired, requireAdmin });
   app.register(require('../../routes/npcs'), { pool, log: testLog, authRequired, requireAdmin });
   app.register(require('../../routes/mechanics'), { pool, authRequired });

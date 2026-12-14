@@ -33,6 +33,29 @@ module.exports = async function (fastify, opts) {
     return !!session && session.status !== 'ended' && isParticipant(req, session.id);
   }
 
+  // Read-modify-write of live_sessions.metadata under a row lock. Players write
+  // `runningPowers` while the ST's dashboard writes everything else, so neither
+  // may save a stale copy over the other. `fn` mutates the parsed blob in place.
+  async function withMetadata(sessionId, fn) {
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [[row]] = await conn.query('SELECT metadata FROM live_sessions WHERE id=? FOR UPDATE', [sessionId]);
+      let meta = {};
+      try { meta = typeof row?.metadata === 'string' ? JSON.parse(row.metadata) : (row?.metadata || {}); } catch (e) { meta = {}; }
+      if (!meta || typeof meta !== 'object' || Array.isArray(meta)) meta = {};
+      const result = fn(meta);
+      await conn.query('UPDATE live_sessions SET metadata=? WHERE id=?', [JSON.stringify(meta), sessionId]);
+      await conn.commit();
+      return result;
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
   // Create a new live session (Generates an 8-character Code) - CHANGED TO requireAdmin
   fastify.post('/api/live-session', { preHandler: [authRequired, requireAdmin, moderateLimiter] }, async (req, reply) => {
     try {
@@ -133,6 +156,7 @@ module.exports = async function (fastify, opts) {
         turnActorId: m.turnActorId, round: m.round,
         activeEffects: Object.fromEntries(Object.entries(m.activeEffects || {}).filter(([id]) => ids.has(id))),
         rollRequests: (m.rollRequests || []).filter((r) => ids.has(String(r.targetId))),
+        runningPowers: Object.fromEntries(Object.entries(m.runningPowers || {}).filter(([id]) => ids.has(id))),
       };
     }
     if (s.status === 'active') {
@@ -269,12 +293,53 @@ module.exports = async function (fastify, opts) {
     try {
       const internalId = await getSessionInternalId(req.params.id);
       const { metadata } = req.body;
-      await pool.query('UPDATE live_sessions SET metadata = ? WHERE id = ?', [JSON.stringify(metadata || {}), internalId]);
+      // runningPowers belongs to the players (POST .../powers): keep the stored copy, not the dashboard's.
+      await withMetadata(internalId, (cur) => {
+        const keep = cur.runningPowers;
+        for (const k of Object.keys(cur)) delete cur[k];
+        Object.assign(cur, metadata || {});
+        if (keep) cur.runningPowers = keep; else delete cur.runningPowers;
+      });
       await emitSessionRefresh(fastify.io, internalId);
       reply.send({ ok: true });
     } catch (e) {
       console.error(e);
       reply.status(500).send({ error: 'Failed to update metadata' });
+    }
+  });
+
+  // Discipline powers a character has running. Kept on the server so a reload
+  // doesn't switch them off and the Storyteller can see them. A player toggles
+  // their own characters; staff may toggle (clear) any.
+  fastify.post('/api/live-session/:id/powers', { preHandler: [authRequired] }, async (req, reply) => {
+    try {
+      const session = await getSessionRow(req.params.id);
+      if (!session) return reply.status(404).send({ error: 'Session not found' });
+      if (session.status === 'ended') return reply.status(400).send({ error: 'That session has ended.' });
+      if (!(await canRead(req, session))) return reply.status(403).send({ error: 'Not a participant in this session' });
+
+      const { characterId, powerId, discipline, name, level, active } = req.body || {};
+      const charId = Number(characterId);
+      const pid = String(powerId || '').slice(0, 80);
+      if (!Number.isInteger(charId) || !pid) return reply.status(400).send({ error: 'characterId and powerId are required' });
+      if (!isStaff(req.user)) {
+        const [own] = await pool.query('SELECT 1 FROM characters WHERE id=? AND user_id=? LIMIT 1', [charId, req.user.id]);
+        if (!own.length) return reply.status(403).send({ error: 'Not your character' });
+      }
+
+      const powers = await withMetadata(session.id, (meta) => {
+        if (!meta.runningPowers || typeof meta.runningPowers !== 'object' || Array.isArray(meta.runningPowers)) meta.runningPowers = {};
+        const list = (meta.runningPowers[charId] || []).filter((p) => p.id !== pid);
+        if (active) list.push({ id: pid, disc: String(discipline || '').slice(0, 60), name: String(name || pid).slice(0, 120), level: Number(level) || 0 });
+        const capped = list.slice(-40);
+        if (capped.length) meta.runningPowers[charId] = capped; else delete meta.runningPowers[charId];
+        return capped;
+      });
+      await emitSessionRefresh(fastify.io, session.id);
+      reply.send({ powers });
+    } catch (e) {
+      log.err('Live session power toggle failed', { error: e.message });
+      reply.status(500).send({ error: 'Failed to update powers' });
     }
   });
 

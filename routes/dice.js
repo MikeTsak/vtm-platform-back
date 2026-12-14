@@ -60,22 +60,10 @@ module.exports = async function (fastify, opts) {
     return s;
   }
 
-  // Tell everyone in the session to refresh; a Messy Critical costs the
-  // roller's domain a point of safety (as the old session log did). `db` is the
-  // caller's connection while it still holds one: asking the pool for another
-  // while holding one can leave every connection waiting (prod freeze).
-  async function afterSessionRoll(db, session, row) {
+  // Tell everyone in the session to refresh. A Messy Critical does NOT touch
+  // domain Safety (user ruling 2026-12-14): only Feeding hunts and Storytellers do.
+  async function afterSessionRoll(session) {
     if (!session) return;
-    if (row.has_messy_critical && row.character_id) {
-      try {
-        const [doms] = await db.query('SELECT division FROM domain_claims WHERE owner_character_id=?', [row.character_id]);
-        if (doms.length) {
-          await db.query('UPDATE domain_claims SET safety_rating = GREATEST(safety_rating - 1, 0) WHERE division=?', [doms[0].division]);
-          await db.query('INSERT INTO admin_audit_logs (admin_id, action, details) VALUES (?, ?, ?)',
-            [0, 'SYSTEM_MESSY_CRIT', `Character ${row.character_id} rolled a Messy Critical. Domain ${doms[0].division} safety reduced.`]);
-        }
-      } catch (e) { log.err('Messy crit safety reduction failed', { error: e.message }); }
-    }
     const io = fastify.io || fastify.server?.io;
     for (const key of new Set([session.session_code, String(session.id)].filter(Boolean))) io?.to?.(`session_${key}`).emit('refresh_session');
   }
@@ -111,7 +99,7 @@ module.exports = async function (fastify, opts) {
           normal: dice.normal, hunger: dice.hunger, hungerLevel: dice.hunger.length,
           difficulty: b.difficulty, note: b.note, isHidden: !!b.isHidden,
         });
-        await afterSessionRoll(pool, session, row);
+        await afterSessionRoll(session);
         return reply.send({ roll: row });
       }
 
@@ -161,7 +149,7 @@ module.exports = async function (fastify, opts) {
             extra: { retainer_id: ghoul.id },
           });
           await conn.commit();
-          await afterSessionRoll(conn, session, row);
+          await afterSessionRoll(session);
           return reply.send({ roll: row, rolls: [row], ghoulSheet: sheet });
         } catch (e) {
           await conn.rollback().catch(() => {});
@@ -200,8 +188,12 @@ module.exports = async function (fastify, opts) {
             ownSpecialtyOnly = false;
             difficulty = Number(request.difficulty) || 0;
             note = `[${request.id.slice(-6)}] Storyteller's request${request.note ? `: ${String(request.note).slice(0, 80)}` : ''}`;
-            await conn.query('UPDATE live_sessions SET metadata=? WHERE id=?',
-              [JSON.stringify({ ...session.metadata, rollRequests: requests.filter(r => r !== request) }), session.id]);
+            // Drop only this request from the freshly locked row: the copy read above is stale by now
+            // (players write runningPowers into the same blob).
+            const [[cur]] = await conn.query('SELECT metadata FROM live_sessions WHERE id=? FOR UPDATE', [session.id]);
+            const fresh = parseSheet(cur?.metadata) || {};
+            fresh.rollRequests = (fresh.rollRequests || []).filter(r => r.id !== request.id);
+            await conn.query('UPDATE live_sessions SET metadata=? WHERE id=?', [JSON.stringify(fresh), session.id]);
           }
 
           // Blood Surge: one server Rouse Check first (not possible at Hunger 5).
@@ -279,7 +271,7 @@ module.exports = async function (fastify, opts) {
 
         if (sheetChanged) await conn.query('UPDATE characters SET sheet=? WHERE id=?', [JSON.stringify(sheet), ch.id]);
         await conn.commit();
-        for (const row of rows) await afterSessionRoll(conn, session, row);
+        await afterSessionRoll(session);
         return reply.send({ roll: rows[rows.length - 1], rolls: rows, sheet });
       } catch (e) {
         await conn.rollback().catch(() => {});
@@ -342,7 +334,7 @@ module.exports = async function (fastify, opts) {
         await conn.commit();
         if (orig.session_id) {
           const [[s]] = await conn.query('SELECT id, session_code FROM live_sessions WHERE id=?', [orig.session_id]);
-          await afterSessionRoll(conn, s, row);
+          await afterSessionRoll(s);
         }
         return reply.send({ roll: row, ghoulSheet: gSheet });
       }
@@ -377,7 +369,7 @@ module.exports = async function (fastify, opts) {
       await conn.commit();
       if (orig.session_id) {
         const [[s]] = await conn.query('SELECT id, session_code FROM live_sessions WHERE id=?', [orig.session_id]);
-        await afterSessionRoll(conn, s, row);
+        await afterSessionRoll(s);
       }
       return reply.send({ roll: row, sheet });
     } catch (e) {

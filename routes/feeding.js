@@ -1,12 +1,11 @@
 // routes/feeding.js
 //
 // The Feeding system: server-authoritative hunting rolls, up to
-// HUNTS_PER_CYCLE per downtime cycle, at least one feeding (a roll or a Herd
-// use) gating downtime submission (see services/downtimeSchedule.js's
-// checkSubmission). Herd uses are not hunts: they repeat until the Herd pool
-// runs dry. Hunting is open from the cycle's opening to its deadline, so the
-// ghoul upkeep that lands before the event (services/ghoulFeeding.js) can
-// only be offset by feeding ghouls early. Dice are rolled here, not on the client — same
+// HUNTS_PER_EVENT between one event and the next (the hunt count resets at each
+// Modern Day event, user rule 2026-11-12; hunting is open any time), at least
+// one feeding (a roll or a Herd use) per downtime cycle gating downtime
+// submission (see services/downtimeSchedule.js's checkSubmission). Herd uses
+// are not hunts: they repeat until the Herd pool runs dry. Dice are rolled here, not on the client — same
 // "server is the source of truth" principle as routes/mechanics.js — so a
 // player can never fabricate or redo a masquerade-affecting result. A roll
 // is persisted as 'pending' the instant it's made; from there the only two
@@ -29,7 +28,7 @@ const { withSheetLock } = require('../utils/sheetLock');
 const { feedGhoul, ghoulStates, ghoulsFor, runGhoulUpkeep, dueUpkeepCycle, nextUpkeepAt } = require('../services/ghoulFeeding');
 const { checkSubmission, readCycles } = require('../services/downtimeSchedule');
 
-const HUNTS_PER_CYCLE = 3;
+const HUNTS_PER_EVENT = 3;
 // Feedings that aren't hunts: no roll, no domain, no cap.
 const NOT_HUNTS = ['herd', 'manual', 'downtime'];
 // Safe feeding paid with a downtime action: no roll, no domain, Hunger -2 (never below 1).
@@ -198,23 +197,36 @@ module.exports = async function (fastify, opts) {
     return (await getSetting('feeding_enabled', 'true')) === 'true';
   }
 
-  // Hunting runs from the cycle's opening to the end of its closing day.
-  function isHuntingOpen(cycle, now = new Date()) {
-    const start = cycle?.cycleStart instanceof Date ? cycle.cycleStart.getTime() : NaN;
-    const end = cycle?.cycleEnd instanceof Date ? cycle.cycleEnd.getTime() : NaN;
-    return !(now.getTime() < start) && !(now.getTime() > end);
+  // The hunt count runs from the last Modern Day event (any event that is not a "Past Time" one,
+  // same rule as services/willpowerReset.js) to the next, so you can feed between scenes. Before
+  // any event has happened it falls back to the cycle's opening. Read it before taking a lock.
+  async function huntWindow(cycle) {
+    const [[r]] = await pool.query(
+      `SELECT (SELECT MAX(date) FROM events WHERE date <= NOW() AND LOWER(title) NOT LIKE '%past time%') AS last,
+              (SELECT MIN(date) FROM events WHERE date > NOW() AND LOWER(title) NOT LIKE '%past time%') AS next`
+    );
+    return { since: r.last || cycle.cycleStart, resetAt: r.next || null };
   }
 
-  // This cycle's feedings for a character (conn may hold the character lock).
-  async function cycleFeedings(db, characterId, cycleIndex) {
+  // This cycle's feedings for a character (conn may hold the character lock). `fed` is per
+  // downtime cycle; `hunts` (only when `huntsSince` is given) counts rolled hunts in any cycle since then.
+  async function cycleFeedings(db, characterId, cycleIndex, huntsSince) {
     const [rows] = await db.query(
       "SELECT * FROM feedings WHERE character_id=? AND cycle_index=? ORDER BY id",
       [characterId, cycleIndex]
     );
+    let hunts;
+    if (huntsSince) {
+      const [[h]] = await db.query(
+        'SELECT COUNT(*) AS n FROM feedings WHERE character_id=? AND created_at >= ? AND outcome NOT IN (?)',
+        [characterId, huntsSince, NOT_HUNTS]
+      );
+      hunts = Number(h.n) || 0;
+    }
     return {
       rows,
       pending: rows.find((r) => r.status === 'pending') || null,
-      hunts: rows.filter((r) => !NOT_HUNTS.includes(r.outcome)).length,
+      hunts,
       fed: rows.some((r) => r.status === 'resolved'),
     };
   }
@@ -287,7 +299,8 @@ module.exports = async function (fastify, opts) {
         "SELECT * FROM feedings WHERE character_id=? AND status='pending' ORDER BY id DESC LIMIT 1",
         [char.id]
       );
-      const cycleRows = await cycleFeedings(pool, char.id, cycleIndex);
+      const hw = await huntWindow(cycle);
+      const cycleRows = await cycleFeedings(pool, char.id, cycleIndex, hw.since);
 
       const herdDots = getHerdDots(char.sheet);
 
@@ -332,8 +345,8 @@ module.exports = async function (fastify, opts) {
         feedings: cycleRows.rows.filter((r) => r.status === 'resolved'),
         fed: cycleRows.fed,
         huntsUsed: cycleRows.hunts,
-        huntsMax: HUNTS_PER_CYCLE,
-        huntingOpen: isHuntingOpen(cycle),
+        huntsMax: HUNTS_PER_EVENT,
+        huntsResetAt: hw.resetAt,
         ghoulsUnfed: await countUnfedGhouls(char.id, cycleIndex),
       });
     } catch (err) {
@@ -369,17 +382,17 @@ module.exports = async function (fastify, opts) {
 
       const cycle = await getCurrentCycle();
       const { cycleIndex } = cycle;
-      if (!isHuntingOpen(cycle)) return reply.status(400).send({ error: 'Hunting is closed until the next downtime cycle opens.' });
+      const { since } = await huntWindow(cycle);
 
       // The character row lock serializes this against a double-submitted
-      // roll (or a concurrent Herd feed), so the per-cycle cap holds.
+      // roll (or a concurrent Herd feed), so the per-event cap holds.
       const result = await withCharacterLock(char.id, async (conn, locked) => {
-        const mine = await cycleFeedings(conn, char.id, cycleIndex);
+        const mine = await cycleFeedings(conn, char.id, cycleIndex, since);
         if (mine.pending) {
           return { code: 409, body: { error: 'Accept your current hunt before hunting again.', feedingId: mine.pending.id, status: 'pending' } };
         }
-        if (mine.hunts >= HUNTS_PER_CYCLE) {
-          return { code: 409, body: { error: `You have already hunted ${HUNTS_PER_CYCLE} times this cycle.` } };
+        if (mine.hunts >= HUNTS_PER_EVENT) {
+          return { code: 409, body: { error: `You have already hunted ${HUNTS_PER_EVENT} times since the last event. Your hunts reset at the next one.` } };
         }
 
         const sheet = locked.sheet;
@@ -486,7 +499,6 @@ module.exports = async function (fastify, opts) {
 
       const cycle = await getCurrentCycle();
       const { cycleIndex } = cycle;
-      if (!isHuntingOpen(cycle)) return reply.status(400).send({ error: 'Feeding is closed until the next downtime cycle opens.' });
 
       // Herd isn't a hunt: it repeats until the pool runs dry, and once you
       // have fed this cycle it is only worth using while Hunger can still drop.
@@ -1037,9 +1049,8 @@ module.exports = async function (fastify, opts) {
         },
         cycleIndex, isCurrent, counts, successPct: pct,
         players: { active: Number(players.active) || 0, fed: Number(players.fed) || 0 },
-        huntsPerCycle: HUNTS_PER_CYCLE,
-        huntingOpen: isHuntingOpen(cycle),
-        huntingClosesAt: cycle.cycleEnd,
+        huntsPerCycle: HUNTS_PER_EVENT,
+        huntsResetAt: (await huntWindow(cycle)).resetAt,
         nextOpening: await nextCycleOpening(),
         nextUpkeepAt: await nextUpkeepAt(),
       });
@@ -1234,7 +1245,7 @@ module.exports = async function (fastify, opts) {
   });
 
   /* ---- Admin: every active character's feeding this cycle ---- */
-  // hunts = rolled hunts (of HUNTS_PER_CYCLE); herd / safe / manual are the other ways to feed.
+  // hunts = rolled hunts (of HUNTS_PER_EVENT); herd / safe / manual are the other ways to feed.
   fastify.get('/api/admin/feeding/roster', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
     try {
       const { cycleIndex, isCurrent } = await adminCycle(req);
@@ -1258,7 +1269,7 @@ module.exports = async function (fastify, opts) {
       reply.send({
         cycleIndex,
         isCurrent,
-        huntsPerCycle: HUNTS_PER_CYCLE,
+        huntsPerCycle: HUNTS_PER_EVENT,
         characters: chars.map((c) => {
           const sheet = parseSheet(c.sheet);
           const predatorType = getPredatorType(sheet);

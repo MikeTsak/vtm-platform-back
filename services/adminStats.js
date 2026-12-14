@@ -731,4 +731,4 @@ async function buildStats(pool, query = {}) {
   return { period: { from: P.from, to: P.to }, cycles: await periodsFromCalendar(), sections };
 }
 
-module.exports = { buildStats, athens, athensMidnight, series };
+module.exports = { buildStats, athens, athensMidnight, series, award, hero, tiles, bars, columns, list, section, num, plural };

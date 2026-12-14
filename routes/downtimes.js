@@ -15,7 +15,9 @@ const {
 const FINAL_STATUSES = ['resolved', 'resolved in scene'];
 const actionName = (title) => String(title || 'your action').replace(/^\[PROJECT\]\s*/, '');
 
+const MIKE_ID = 3;
 const RESOLVER_NAME_SQL = `CASE 
+  WHEN d.resolved_collab = 1 THEN 'Mike & Kikos'
   WHEN res.id = 3 OR LOWER(TRIM(res.display_name)) = 'admin' THEN 'Mike'
   WHEN res.id = 5 OR LOWER(TRIM(res.display_name)) = 'st kikos' THEN 'Kikos'
   ELSE res.display_name 
@@ -485,6 +487,7 @@ module.exports = async function (fastify, opts) {
       scene_id,
       scene_title,
       resolved_by,
+      resolved_collab,
       resolution_image_url,
       resolution_image_name,
       resolution_images,
@@ -560,14 +563,19 @@ module.exports = async function (fastify, opts) {
     const isNowResolved = normalizedStatus && FINAL_STATUSES.includes(normalizedStatus.toLowerCase());
     const wasResolved = FINAL_STATUSES.includes(String(before.status || '').toLowerCase());
 
-    if (resolved_by !== undefined) {
-      fields.push('resolved_by=?');
+    // Mike & Kikos together: resolved_by is Mike, the flag makes the name say both. Any other way
+    // of setting the resolver (or reopening) clears it.
+    if (resolved_collab && normalizedStatus !== 'submitted') {
+      fields.push('resolved_by=?', 'resolved_collab=1');
+      vals.push(MIKE_ID);
+    } else if (resolved_by !== undefined) {
+      fields.push('resolved_by=?', 'resolved_collab=0');
       vals.push(resolved_by || null);
     } else if (isNowResolved && (!wasResolved || (typeof gm_resolution === 'string' && gm_resolution !== before.gm_resolution))) {
-      fields.push('resolved_by=?');
+      fields.push('resolved_by=?', 'resolved_collab=0');
       vals.push(req.user.id);
     } else if (normalizedStatus === 'submitted') {
-      fields.push('resolved_by=?');
+      fields.push('resolved_by=?', 'resolved_collab=0');
       vals.push(null);
     }
 
@@ -657,7 +665,7 @@ module.exports = async function (fastify, opts) {
       vals.push(status);
       fields.push('reopened_at=NULL');
       if (status === 'Resolved in scene') {
-        fields.push('resolved_by=?');
+        fields.push('resolved_by=?', 'resolved_collab=0');
         vals.push(req.user.id);
         fields.push('resolved_at=?');
         vals.push(new Date());

@@ -24,3 +24,7 @@ process.env.DB_NAME = process.env.TEST_DB_NAME;
 require('../../services/media').imageClient.uploadImage = async () => {
   throw new Error('Tests never upload to the real image host (tests/setup/env.js)');
 };
+
+// The snow game is only open December to 8 January (services/snowGame.js
+// seasonOpen): keep it open for the snow tests all year round.
+process.env.SNOW_SEASON_ALWAYS_OPEN = 'true';
