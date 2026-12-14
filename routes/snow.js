@@ -44,7 +44,7 @@ module.exports = async function (fastify, opts) {
     // board/clan/gift query can reach (they all JOIN characters), and can't gift.
     if (!ch && !isAdmin(req.user)) return reply.code(403).send({ error: 'You need a character to play.' });
     req.snow = ch
-      ? { season: game.seasonKey(), charId: ch.id, hidden: !!ch.is_hidden }
+      ? { season: game.seasonKey(), charId: ch.id, hidden: !!ch.is_hidden || isAdmin(req.user), admin: isAdmin(req.user) } // admin snow never ranks or counts
       : { season: game.seasonKey(), charId: -req.user.id, hidden: true, practice: true };
     if (ch) await adoptRetiredSave(req.user.id, req.snow);
     await pool.query('INSERT IGNORE INTO snow_game (season, character_id) VALUES (?, ?)', [req.snow.season, req.snow.charId]);
@@ -564,7 +564,7 @@ module.exports = async function (fastify, opts) {
   fastify.post('/api/snow/gift', pre, async (req, reply) => {
     const to = Number(req.body?.to);
     const amount = Math.floor(Number(req.body?.amount));
-    if (req.snow.practice) return reply.code(403).send({ error: 'Practice snow stays with the Storytellers.' });
+    if (req.snow.practice || req.snow.admin) return reply.code(403).send({ error: 'Storyteller snow stays with the Storytellers.' });
     if (!Number.isInteger(to) || to <= 0 || to === req.snow.charId) return reply.code(400).send({ error: 'Pick someone else.' });
     if (!Number.isFinite(amount) || amount < game.GIFT_MIN) return reply.code(400).send({ error: `Send at least ${game.GIFT_MIN} snow.` });
     const res = await withRow(req.snow, async (s, now, conn) => {
@@ -598,7 +598,7 @@ module.exports = async function (fastify, opts) {
          SELECT g.season, g.character_id, c.name, g.total,
                 ROW_NUMBER() OVER (PARTITION BY g.season ORDER BY g.total DESC, g.character_id) AS rnk
            FROM snow_game g JOIN characters c ON c.id = g.character_id
-          WHERE g.total > 0 AND COALESCE(c.is_hidden, 0) = 0
+          WHERE g.total > 0 AND COALESCE(c.is_hidden, 0) = 0 AND ${game.notAdminSql()}
        ) t WHERE rnk <= 3 ORDER BY season DESC, total DESC`
     );
     return rows.filter((r) => game.seasonFinished(r.season)).map((r) => ({ ...r, rnk: Number(r.rnk), total: Number(r.total) }));
@@ -641,8 +641,10 @@ module.exports = async function (fastify, opts) {
   // once per window open, not on every click.
   fastify.get('/api/snow/flavor', pre, async () => {
     const first = (n) => String(n || '').trim().split(/\s+/)[0];
-    // Placeholder/test sheets ("test", "asdf", "Retainer 1") are not names.
-    const junk = /^(test\w*|asdf\w*|qwe\w*|xxx+|dummy|sample|retainer|ghoul|npc|new|untitled|name|\W*|.)$/i;
+    // Placeholder/test sheets ("test", "asdf", "Retainer 1") are not names. Unicode-aware
+    // (the u flag, \p{L}): plain \W counts Greek letters as non-word, which once
+    // threw out every Greek name and left only the few in Latin letters.
+    const junk = /^(test[\p{L}\p{N}]*|asdf[\p{L}\p{N}]*|qwe[\p{L}\p{N}]*|xxx+|dummy|sample|retainer|ghoul|npc|new|untitled|name|[^\p{L}\p{N}]*|.)$/iu;
     const uniq = (list) => [...new Set(list.map(first).filter((n) => n && !junk.test(n)))].slice(0, 60);
     const [rets] = await pool.query(
       `SELECT r.name, JSON_EXTRACT(r.sheet, '$.isGhoul') = true AS ghoul FROM retainers r

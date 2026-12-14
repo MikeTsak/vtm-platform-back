@@ -20,7 +20,7 @@ const TOOLS = [
   { id: 'pusher', name: 'Steak του Σερίφη', lore: 'Stake, not steak. Nobody corrects the Sheriff twice.', click: 12, share: 0.02, price: 20000 },
   { id: 'blower', name: 'Ο Φυσητήρας του Κακού Λύκου', lore: "He'll huff, and he'll puff, and he'll blow your snow away.", click: 30, share: 0.04, price: 400000 },
   { id: 'plow', name: 'Το Εκχιονιστικό του Πρίγκιπα', lore: 'Gangrel-built: mud and fur, claw marks down the doors. The Prince drives it in person, crown and all.', click: 80, share: 0.08, price: 8000000 },
-  { id: 'nose', name: 'Η Μύτη του Πινπινδόριο', lore: 'Μεγάλη σαν του Πινόκιο, και μακραίνει με κάθε ψέμα. «Δεν φτυαρίζω εγώ», λέει ο Πινπινδόριο. Η μύτη φτυαρίζει.', click: 200, share: 0.11, price: 160000000 },
+  { id: 'nose', name: 'Η Μύτη του Πινπινδόριο', lore: 'Ο Γιάνκο λέει ότι καθαρίζει χιόνι πιο γρήγορα από ποτέ. Έδωσες τα παπούτσια σου γι\' αυτή.', click: 200, share: 0.11, price: 160000000 },
   { id: 'sickle', name: 'Το Δρεπάνι του Κρόνου', lore: 'Το έκλεψες από την Αίρεση. Ακόμα το ψάχνουν. Ψάχνουν πολύ, πολύ προσεκτικά.', click: 500, share: 0.14, price: 3200000000 },
   { id: 'calypso', name: 'Το Κύπελλο της Καλυψώς', lore: 'Κράτησε τον Οδυσσέα επτά χρόνια στο νησί της. Μια γουλιά, και το χιόνι ξεχνάει να πέσει.', click: 1300, share: 0.18, price: 64000000000 },
 ];
@@ -44,14 +44,17 @@ const HELPERS = [
   { id: 'kronos', name: 'Η Αίρεση του Κρόνου', lore: 'Άλλαξαν το όνομά τους σε Αίρεση του Χιονιού. Η προφητεία πλέον λέει ένα πράγμα: φτυάρι.', rate: 110000, base: 1300000000 },
   { id: 'kotes', name: 'Οι Κότες', lore: 'Κοτέεεες! An army of chickens pecking the snow away. Brave? No. Effective? Very.', rate: 260000, base: 5100000000 },
   { id: 'mages', name: 'Οι Μάγοι μαζεύουν χιόνι', lore: 'Ένα ξόρκι και το χιόνι γίνεται περιστέρια. Το Paradox έρχεται αργότερα, με τόκο.', rate: 650000, base: 20000000000 },
-  { id: 'kassifoni', name: 'Κασσιφώνη Giovanni', lore: 'Ξανθιά, πανέμορφη, Hecata της οικογένειας Giovanni. Οι νεκροί της φτυαρίζουν το χιόνι και κανείς τους δεν παραπονιέται. Δεν μπορούν.', rate: 1000000, base: 42000000000 },
+  { id: 'kassifoni', name: 'Κασσιφώνη Καληφώνη', lore: 'Ξανθιά, πανέμορφη, Hecata. Οι νεκροί της φτυαρίζουν το χιόνι και κανείς τους δεν παραπονιέται. Δεν μπορούν.', rate: 1000000, base: 42000000000 },
   { id: 'kallikantzaroi', name: 'Καλικάντζαροι του Death Disco', lore: 'Straight from the 58th Goblin Party: they stopped sawing the world tree and started sawing the snow.', rate: 1600000, base: 75000000000 },
   { id: 'therian', name: 'Οι Θηριάνθρωποι μαζεύουν χιόνι', lore: 'Μισοί άνθρωποι, μισοί θηρία, φτυαρίζουν και με τις δύο μορφές. Με τη μία τρώνε και το φτυάρι.', rate: 4000000, base: 300000000000 },
   { id: 'rumors', name: 'Οι Κουτσομπόλες των Rumors', lore: 'Μαγκιά μόνο με φήμες. Takes so hot the snow melts on contact. Nobody knows who posted them.', rate: 10000000, base: 1000000000000 },
   { id: 'alter', name: 'Το Alter Επιστρέφει', lore: 'Κανάλι 5 is back after 13 years: live from every street, 24/7. So much hot air the snow gives up.', rate: 65000000, base: 14000000000000 },
   { id: 'nekropoli', name: 'Η Αποστολή στη Νεκρόπολη', lore: 'Badly planned and disorganised, everyone agrees. Somehow the snow is gone anyway.', rate: 430000000, base: 170000000000000 },
   { id: 'hades', name: 'Ο Άδης & οι Λυκάνθρωποι', lore: 'Ο Άδης άνοιξε τις πύλες: οι λυκάνθρωποι κατεβάζουν το χιόνι στον Κάτω Κόσμο. Ο Κέρβερος γλείφει ό,τι μένει.', rate: 1100000000, base: 600000000000000 },
-  { id: 'triandria', name: 'Η Τριανδρία (Εκεχειρία)', lore: 'A Christmas truce: the Triumvirate shovels too. Nobody trusts them. The streets are clean, though.', rate: 2900000000, base: 2100000000000000 },
+  // Η Τριανδρία split in three (user 12-15); id 'triandria' kept for Ιωάννης so owned helpers and upgrades survive.
+  { id: 'triandria', name: 'Ο Ιωάννης ο Αρχαίος', lore: 'Ο Nosferatu της Τριανδρίας. Φτυαρίζει από τους υπονόμους προς τα πάνω. Το χιόνι εξαφανίζεται. Κανείς δεν τον είδε.', rate: 2900000000, base: 2100000000000000 },
+  { id: 'grigorios', name: 'Ο Γρηγόριος ο Αρχαίος', lore: 'Ο Lasombra της Τριανδρίας. Οι σκιές του μαζεύουν το χιόνι. Το πού το πάνε, καλύτερα να μη ρωτήσεις.', rate: 4200000000, base: 3400000000000000 },
+  { id: 'vasileios', name: 'Ο Βασίλειος ο Αρχαίος', lore: 'Ο Malkavian της Τριανδρίας. Ξέρει πότε θα σταματήσει το χιόνι. Το ξέρει από το 1453.', rate: 5600000000, base: 4800000000000000 },
   { id: 'sanatorio', name: 'Το Σανατόριο της Πάρνηθας', lore: 'Το εγκαταλειμμένο Σανατόριο ξανάνοιξε. Οι ασθενείς φτυαρίζουν όλη νύχτα. Τη μέρα δεν τους έχει δει κανείς.', rate: 7500000000, base: 7000000000000000 },
   { id: 'bloodhunt', name: 'Blood Hunt στο Χιόνι', lore: 'The Prince declares a Blood Hunt on the snow itself. Every Kindred in Athens must now shovel, by law.', rate: 21000000000, base: 26000000000000000 },
   { id: 'sun', name: 'Ο Ήλιος (ναι, αυτός)', lore: 'Final Death for the snow. And for you, if you look at it. Bought at your own risk.', rate: 150000000000, base: 310000000000000000 },
@@ -64,7 +67,7 @@ const GROWTH = 1.15;
 const UPGRADE_AT = [10, 25, 50, 100, 150, 200, 300];
 const UPGRADE_PRICE_X = [20, 100, 1000, 1e4, 1e5, 1e6, 1e7];
 const UPGRADE_NAMES = {
-  kassifoni: ['Οικογενειακός Τάφος', 'Φαντάσματα με Φτυάρια', 'Η Τυχερή Ξανθιά Μπούκλα', 'Κυριακάτικο Τραπέζι των Giovanni', 'Ψυχές σε Υπερωρία', 'Η Οικογένεια Εγκρίνει', 'Βασίλισσα των Νεκρών'],
+  kassifoni: ['Οικογενειακός Τάφος', 'Φαντάσματα με Φτυάρια', 'Η Τυχερή Ξανθιά Μπούκλα', 'Κυριακάτικο Τραπέζι των Hecata', 'Ψυχές σε Υπερωρία', 'Η Οικογένεια Εγκρίνει', 'Βασίλισσα των Νεκρών'],
   akindynos: ['Φακός Ζουμ', 'Τρίποδο στο Χιόνι', 'Φλας που Λιώνει', 'Έκθεση στο Γκάζι', 'Ημερολόγιο 2027 με Νιφάδες', 'Drone Λήψεις', 'Retrospective στο Μπενάκη'],
   ministry: ['Γενικός Γραμματέας Χιονιού', 'Έντυπο σε Τρία Αντίγραφα', 'Σφραγίδα Νιφάδας', 'Ψηφιακή Νιφάδα (gov.gr)', 'Υφυπουργός Λάσπης', 'Επιτροπή Ελέγχου Επιτροπών', 'Ο Άδμητος Υπουργός Επικρατείας'],
   logistis: ['Αριθμομηχανή με Χαρτάκι', 'Excel με Μακροεντολές', 'Ισολογισμός Χιονιού', 'Απόσβεση Φτυαριών', 'Εμπρόθεσμη Δήλωση', 'Επιστροφή Φόρου (Θαύμα)', 'Ο Λογιστής των Kindred'],
@@ -86,7 +89,9 @@ const UPGRADE_NAMES = {
   rumors: ['Anonymous Posting', 'Etiquette στον Κάδο', 'Μαγκιά Μόνο με Φήμες', 'Ορθογραφικά Δωρεάν', 'Β΄ Πληθυντικός με -ε', 'Τα Βλέπω', 'Κάποιος Τα Είπε'],
   alter: ['Κανάλι 5 HD', 'Breaking News 24/7', 'Ρεπορτάζ από την Πάρνηθα', 'Πάνελ με 9 Παράθυρα', 'Ο Καιρός με Κάμερα', 'Ρεκόρ Τηλεθέασης', '13 Χρόνια Αναμονής'],
   nekropoli: ['Χάρτης (Λάθος)', 'Φακοί με Μπαταρίες', 'Σχέδιο (Περίπου)', 'Αποστολή v2', 'Επιζώντες!', 'Ο Keeper Κρατάει Αγωνία', 'Το Wipe Σταμάτησε'],
-  triandria: ['Λευκή Σημαία', 'Χριστουγεννιάτικη Εκεχειρία', 'Κοινό Φτυάρι', 'Τρία Φτυάρια, Μία Ψυχή', 'Ύποπτη Συμμαχία', 'Μυστική Συνάντηση', 'Πολλά Έτη (Μετά Πάλι Πόλεμος)'],
+  triandria: ['Χάρτης των Υπονόμων', 'Φτυάρι από Κόκαλο', 'Ο Βασιλιάς των Αρουραίων', 'Κανείς δεν Κοιτάει Κάτω', 'Το Δίκτυο των Nosferatu', 'Χιλιετίες στο Σκοτάδι', 'Ο Αρχαίος των Υπονόμων'],
+  grigorios: ['Σκιά με Φτυάρι', 'Το Βάθος (Abyss) Βοηθάει', 'Μαύρα Πλοκάμια', 'Δεν Ρίχνει Είδωλο', 'Το Κόλπο του Φεγγαριού', 'Ο Σκοτεινός Θρόνος', 'Ο Αρχαίος των Σκιών'],
+  vasileios: ['Η Φωνή που Ψιθυρίζει', 'Προφητεία στο Ψυγείο', 'Ο Λαβύρινθος του Νου', 'Το Ημερολόγιο του 1453', 'Ξέρει Τι Σκέφτεσαι', 'Το Δίκτυο των Malkavian', 'Ο Αρχαίος της Τρέλας'],
   bloodhunt: ['Κήρυξη από τον Πρίγκιπα', 'Ο Σερίφης Συντονίζει', 'Αμοιβή ανά Νιφάδα', 'Όλη η Αυλή στο Κυνήγι', 'Η Νύχτα των Μακριών Φτυαριών', 'Ο Σερίφης δεν Κοιμάται', 'Τελεσίγραφο στον Χειμώνα'],
   sun: ['Γυαλιά Ηλίου', 'Αντηλιακό για Kindred (δεν Δουλεύει)', 'Ανατολή στις 7:42', 'Θερινή Ώρα', 'Καύσωνας Αυγούστου', 'Τελικός Θάνατος του Χιονιού', 'Ναι, Αυτός'],
 };
@@ -409,8 +414,12 @@ function notePlay(s, nowMs) {
 // Only active player characters' names appear anywhere in the snow game (board,
 // clans, gifts, live bar, gossip, retainer name pools, admin stats): played by
 // someone, not hidden, dead, gone, exiled, missing or called away. SQL for alias `a`.
+// Admin snow never counts anywhere (user 12-15): a character owned by an admin
+// is left out of every board, total, goal, feed and name list, like a hidden one.
+const notAdminSql = (a = 'c') => `NOT EXISTS (SELECT 1 FROM users snow_au WHERE snow_au.id = ${a}.user_id AND snow_au.role = 'admin')`;
 const activeSql = (a = 'c') => `${a}.user_id IS NOT NULL AND COALESCE(${a}.is_hidden, 0) = 0 AND COALESCE(${a}.is_deceased, 0) = 0
-  AND COALESCE(${a}.is_left, 0) = 0 AND COALESCE(${a}.is_exiled, 0) = 0 AND COALESCE(${a}.is_missing, 0) = 0 AND COALESCE(${a}.is_called, 0) = 0`;
+  AND COALESCE(${a}.is_left, 0) = 0 AND COALESCE(${a}.is_exiled, 0) = 0 AND COALESCE(${a}.is_missing, 0) = 0 AND COALESCE(${a}.is_called, 0) = 0
+  AND ${notAdminSql(a)}`;
 
 // The season: December to 8 January (Athens), user's call 12-14. Season Y
 // runs through 8 Jan Y+1 and closes at 00:00 Athens on 9 Jan (22:00 UTC on
@@ -438,5 +447,5 @@ module.exports = {
   BREACH_HALT_SECS, PRESTIGE_UNIT, PRESTIGE_BONUS, PERKS, PERK_BY_ID, hasPerk, offlineCap, startTool, prestigeNeed, repairPotency, noteNight, GIFT_MAX_SHARE, GIFT_MIN, GIFT_TAX, GIFT_COOLDOWN_SECS, HUNTER_TITHE, EVENT_MULT,
   toolAt, nextToolPrice, parseHelpers, parseList, parseStats, stat, bump, helperPrice, helperMult, prestigeFor, mult,
   perSec, perClick, buffActive, beastActive, halted, factorAt, eventDay, athens, produced, allowedClicks, hungerNow, feedHunger,
-  rollGolden, rollHunter, adventToday, adventPresent, checkAchievements, SECRET_IDS, LIVE, LIVE_MAX_MIN, STORM_MULT, RAIN_COOLDOWN_SECS, RAIN_LUCKY_SHARE, GOBLIN_CAP, GOBLIN_GAP_MS, GOBLIN_SECS, GOBLIN_MIN, liveActive, parseLive, secretCount, bloodBonus, seasonKey, seasonEnd, seasonOpen, seasonFinished, notePlay, activeSql,
+  rollGolden, rollHunter, adventToday, adventPresent, checkAchievements, SECRET_IDS, LIVE, LIVE_MAX_MIN, STORM_MULT, RAIN_COOLDOWN_SECS, RAIN_LUCKY_SHARE, GOBLIN_CAP, GOBLIN_GAP_MS, GOBLIN_SECS, GOBLIN_MIN, liveActive, parseLive, secretCount, bloodBonus, seasonKey, seasonEnd, seasonOpen, seasonFinished, notePlay, activeSql, notAdminSql,
 };

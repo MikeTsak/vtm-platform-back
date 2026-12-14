@@ -29,7 +29,7 @@ const HELPER_NAME = new Map(game.HELPERS.map((h) => [h.id, h.name]));
 const TOOL_NAME = new Map(game.TOOLS.map((t) => [t.id, t.name]));
 const BADGE_NAME = new Map(game.ACHIEVEMENTS.map((a) => [a.id, a.name]));
 const PERK_NAME = new Map(game.PERKS.map((p) => [p.id, p.name]));
-const BIG_HELPERS = new Set(['metro', 'kotes', 'kallikantzaroi', 'rumors', 'alter', 'nekropoli', 'triandria', 'bloodhunt', 'sun']);
+const BIG_HELPERS = new Set(['metro', 'kotes', 'kallikantzaroi', 'rumors', 'alter', 'nekropoli', 'triandria', 'grigorios', 'vasileios', 'hades', 'sanatorio', 'kassifoni', 'mages', 'therian', 'kronos', 'bloodhunt', 'sun']);
 
 function moment(e, n) {
   switch (e.kind) {

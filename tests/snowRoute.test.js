@@ -394,3 +394,35 @@ describe('live events and the city goal', () => {
   });
 });
 
+describe('admin snow never counts', () => {
+  it("an admin's own character plays unranked, off every total, and cannot gift", async () => {
+    const st = await registerUser(app);
+    await pool.query("INSERT INTO characters (user_id, name, clan, sheet) VALUES (?, 'Storyteller', 'Ventrue', '{}')", [st.user.id]);
+    await pool.query("UPDATE users SET role = 'admin' WHERE id = ?", [st.user.id]);
+    const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: st.email, password: st.password } });
+    st.cookie = login.cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+    await call(st, 'GET', '/api/snow/me');
+    await pool.query('UPDATE snow_game g JOIN characters c ON c.id = g.character_id SET g.total = 1e30, g.balance = 1e30, g.last_golden_at = NOW() WHERE c.user_id = ?', [st.user.id]);
+    const me = (await call(st, 'GET', '/api/snow/me')).json();
+    expect(me.my_rank).toBeNull();
+    expect(me.board.map((b) => b.name)).not.toContain('Storyteller');
+    const court = (await call(alice, 'GET', '/api/snow/court')).json();
+    expect(court.clans.map((c) => c.clan)).not.toContain('Ventrue');
+    const [[a]] = await pool.query('SELECT c.id FROM characters c WHERE c.user_id = ?', [alice.user.id]);
+    expect((await call(st, 'POST', '/api/snow/gift', { to: a.id, amount: 1000 })).statusCode).toBe(403);
+    const feed = (await call(alice, 'GET', '/api/snow/feed')).json();
+    expect((feed.lines || []).join(' ')).not.toContain('Storyteller');
+  });
+});
+
+describe('flavor names', () => {
+  it('keeps Greek names, drops test sheets', async () => {
+    const eu = await registerUser(app);
+    await pool.query("INSERT INTO characters (user_id, name, clan, sheet) VALUES (?, 'Ευδοξία Παπαδάκη', 'Tremere', '{}')", [eu.user.id]);
+    await pool.query("INSERT INTO npcs (name, clan) VALUES ('test', 'Tremere')");
+    const f = (await call(alice, 'GET', '/api/snow/flavor')).json();
+    expect(f.tremere).toContain('Ευδοξία');
+    expect(f.tremere).not.toContain('test');
+  });
+});
+

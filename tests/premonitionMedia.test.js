@@ -65,9 +65,10 @@ describe('GET /api/premonitions/media/:id', () => {
   });
 
   it('resolves premonitions.id even when premonition_media.id shares the same numeric id', async () => {
-    const [[{ nextId }]] = await pool.query(
+    const [[{ nextId: rawNext }]] = await pool.query(
       'SELECT GREATEST(COALESCE((SELECT MAX(id) FROM premonitions),0), COALESCE((SELECT MAX(id) FROM premonition_media),0)) + 1 AS nextId'
     );
+    const nextId = Number(rawNext); // MySQL returns this as a string: + 1 would append a digit
     // Old premonition owning premonition_media.id = nextId (for `recipient` only).
     await pool.query("INSERT INTO premonition_media (id, mime, size, data) VALUES (?, 'image/png', 3, 'xyz')", [nextId]);
     const [oldP] = await pool.query(
