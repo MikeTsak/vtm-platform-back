@@ -71,6 +71,33 @@ describe('snow game routes', () => {
     expect(board.some((b) => b.me)).toBe(false);
   });
 
+  it("ΑΑΔΕ's cut (gift tax, will tax, piles left to it) lands in the balance of the admin named admin", async () => {
+    const boss = await registerUser(app);
+    await pool.query("UPDATE users SET role='admin', display_name='admin' WHERE id=?", [boss.user.id]);
+    const [d, e, f] = [await registerUser(app), await registerUser(app), await registerUser(app)];
+    for (const [u, name] of [[d, 'Dora'], [e, 'Eli'], [f, 'Fotis']]) {
+      await pool.query("INSERT INTO characters (user_id, name, clan, sheet) VALUES (?, ?, 'Toreador', '{}')", [u.user.id, name]);
+      await call(u, 'POST', '/api/snow/golden');
+      await setRow(u, 'g.balance = 100000, g.total = 2e7'); // total 2e7 = Diablerie level 1
+    }
+    const aade = async () => Number((await pool.query('SELECT balance FROM snow_game WHERE character_id = ?', [-boss.user.id]))[0][0]?.balance || 0);
+    const [[eli]] = await pool.query("SELECT id FROM characters WHERE name = 'Eli'");
+    expect((await call(d, 'POST', '/api/snow/gift', { to: eli.id, amount: 5000 })).statusCode).toBe(200);
+    expect(await aade()).toBe(500); // 10% of the gift
+    const before = (await call(e, 'GET', '/api/snow/me')).json().balance;
+    expect((await call(e, 'POST', '/api/snow/diablerie', { heir: 'aade' })).statusCode).toBe(200);
+    expect(await aade()).toBeCloseTo(500 + Math.floor(before), -1); // the whole pile (production ticks a little)
+    expect((await call(f, 'POST', '/api/snow/diablerie', {})).statusCode).toBe(200); // nobody: lost, not ΑΑΔΕ's
+    expect(await aade()).toBeCloseTo(500 + Math.floor(before), -1);
+
+    // leave no trace: later tests count players, board rows and events
+    const [mine] = await pool.query('SELECT id FROM characters WHERE user_id IN (?, ?, ?)', [d.user.id, e.user.id, f.user.id]);
+    const ids = [...mine.map((c) => c.id), -boss.user.id];
+    for (const t of ['snow_game', 'snow_events', 'snow_activity']) await pool.query(`DELETE FROM ${t} WHERE character_id IN (?)`, [ids]);
+    await pool.query('DELETE FROM snow_gifts WHERE from_char IN (?) OR to_char IN (?)', [ids, ids]);
+    await pool.query('DELETE FROM characters WHERE id IN (?)', [mine.map((c) => c.id)]);
+  });
+
   it('the first golden flake unlocks with a gift; the next is on cooldown', async () => {
     const caught = (await call(alice, 'POST', '/api/snow/golden')).json();
     expect(caught).toMatchObject({ unlocked: true, balance: g.STARTER_GIFT, golden: { kind: 'gift', amount: g.STARTER_GIFT } });

@@ -64,6 +64,20 @@ module.exports = async function (fastify, opts) {
     gateCache.set(req.user.id, { at: Date.now(), snow: req.snow });
   };
   const gateCache = new Map(); // ponytail: grows by one entry per player; fine at this scale
+  // ΑΑΔΕ's cut (gift and will tax, piles left to it) is paid into the balance of the admin whose
+  // display name is "admin" (user's rule 12-15), on its own save: the character's if it has one, else
+  // its practice row. Balance only: never the board total. Runs inside the payer's transaction (conn).
+  async function payAade(conn, season, amount) {
+    const cut = Math.floor(amount);
+    if (!(cut >= 1)) return;
+    const [[a]] = await conn.query("SELECT id FROM users WHERE role = 'admin' AND display_name = 'admin' ORDER BY id LIMIT 1");
+    if (!a) return;
+    const [[ch]] = await conn.query('SELECT id FROM characters WHERE user_id = ? ORDER BY id LIMIT 1', [a.id]);
+    await conn.query(
+      'INSERT INTO snow_game (season, character_id, balance) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE balance = balance + VALUES(balance)',
+      [season, ch ? ch.id : -a.id, cut]
+    );
+  }
   // The snow save belongs to the player, not the character: when a character
   // dies or retires (services/characterRetirement.js frees characters.user_id
   // and sets retired_user_id), the player's next character takes the old save
@@ -502,10 +516,12 @@ module.exports = async function (fastify, opts) {
         );
         game.bump(s, 'wills');
         s.log('will', heir, left);
+        await payAade(conn, req.snow.season, left - landed);
         will = landed;
       } else if (toAade && s.balance >= 1) {
         game.bump(s, 'aade_wills');
         s.log('will', 'aade', Math.floor(s.balance));
+        await payAade(conn, req.snow.season, s.balance);
       }
       const keep = game.hasPerk(s, 'keep_helpers') ? 0.05 : 0;
       const helpers = game.parseHelpers(Object.fromEntries(Object.entries(s.helpers).map(([id, n]) => [id, Math.floor(n * keep)])));
@@ -785,12 +801,12 @@ module.exports = async function (fastify, opts) {
       await conn.query('INSERT IGNORE INTO snow_poker_tables (id, state, updated_at) VALUES (?, ?, UTC_TIMESTAMP(3))', [roulette.ID, JSON.stringify(roulette.newTable())]);
       row = await read();
     }
-    const t = JSON.parse(row.state);
+    const t = roulette.load(row.state);
     return { t, seq0: t.seq };
   }
   const readRoulette = async () => {
     const [[row]] = await pool.query('SELECT state FROM snow_poker_tables WHERE id = ?', [roulette.ID]);
-    return row ? JSON.parse(row.state) : roulette.newTable();
+    return row ? roulette.load(row.state) : roulette.newTable();
   };
   async function roulettePay(conn, t, r, now) {
     await conn.query(
@@ -820,7 +836,7 @@ module.exports = async function (fastify, opts) {
   fastify.get('/api/snow/roulette', pre, async (req, reply) => {
     let t = await readRoulette();
     const open = casinoOpenOn(await casinoDays(), Date.now());
-    if (!open && (t.phase === 'idle' || t.phase === 'result')) return reply.code(404).send({ error: 'Not found.' });
+    if (!open && (t.phase === 'idle' || t.phase === 'result' || !Object.keys(t.bets).length)) return reply.code(404).send({ error: 'Not found.' });
     if (roulette.due(t, Date.now())) {
       t = await pokerTx(async (conn) => { const lk = await lockRoulette(conn); await rouletteSave(conn, lk, Date.now()); return lk.t; });
     }
@@ -830,26 +846,41 @@ module.exports = async function (fastify, opts) {
     return { ...(await view(req.snow, r.s, r.now)), ...out };
   });
 
+  // The last round ended while you were away: pay it first (yours in memory, the others in SQL).
+  async function rouletteSettleDue(lk, s, now, conn, charId) {
+    for (const r of roulette.tick(lk.t, now)) {
+      if (r.c === charId) casinoSettle(s, 'roulette', r.stake, null, r.payout, { n: lk.t.n, round: lk.t.round, bets: r.bets });
+      else await roulettePay(conn, lk.t, r, now);
+    }
+  }
+  const rouletteSaveState = (conn, t) => conn.query('UPDATE snow_poker_tables SET state = ?, updated_at = UTC_TIMESTAMP(3) WHERE id = ?', [JSON.stringify(t), roulette.ID]);
+
   // { bets: [{ pick, bet }] }: chips on the table for this round; the stake leaves your balance now.
+  // { action: 'cancel' }: take all your chips back, while betting is still open.
   fastify.post('/api/snow/roulette', pre, async (req, reply) => {
-    if (!casinoOpenOn(await casinoDays(), Date.now())) return reply.code(404).send({ error: 'Not found.' });
-    const list = casino.rouletteBets(req.body?.bets);
-    if (!list) return reply.code(400).send({ error: `Place your chips on the table, at least ${casino.MIN_BET} snow each.` });
-    const name = await seatName(req.snow);
+    const cancel = req.body?.action === 'cancel';
+    if (!cancel && !casinoOpenOn(await casinoDays(), Date.now())) return reply.code(404).send({ error: 'Not found.' });
+    const list = cancel ? null : casino.rouletteBets(req.body?.bets);
+    if (!cancel && !list) return reply.code(400).send({ error: `Place your chips on the table, at least ${casino.MIN_BET} snow each.` });
+    const name = cancel ? '' : await seatName(req.snow);
     let lk = null;
     const res = await withRow(req.snow, async (s, now, conn) => {
       if (!s.unlocked) return LOCKED;
-      for (const r of roulette.tick(lk.t, now)) { // the last round ended first: pay it (yours in memory, the others in SQL)
-        if (r.c === req.snow.charId) casinoSettle(s, 'roulette', r.stake, null, r.payout, { n: lk.t.n, round: lk.t.round, bets: r.bets });
-        else await roulettePay(conn, lk.t, r, now);
+      await rouletteSettleDue(lk, s, now, conn, req.snow.charId);
+      if (cancel) {
+        const back = roulette.cancel(lk.t, req.snow.charId, now);
+        if (!back) return { fail: { code: 409, error: 'No chips to take back: the ball may already be thrown.' } };
+        s.balance += back;
+        s.log('roulette_cancel', lk.t.round, back);
+      } else {
+        const stake = list.reduce((a, x) => a + x.bet, 0);
+        if (stake > s.balance) return { fail: { code: 409, error: 'Not enough snow for that bet.' } };
+        const err = roulette.place(lk.t, req.snow.charId, name, list, now, req.snow.season);
+        if (err) return { fail: { code: 409, error: err } };
+        s.balance -= stake;
+        s.log('roulette_bet', lk.t.round, stake);
       }
-      const stake = list.reduce((a, x) => a + x.bet, 0);
-      if (stake > s.balance) return { fail: { code: 409, error: 'Not enough snow for that bet.' } };
-      const err = roulette.place(lk.t, req.snow.charId, name, list, now, req.snow.season);
-      if (err) return { fail: { code: 409, error: err } };
-      s.balance -= stake;
-      s.log('roulette_bet', lk.t.round, stake);
-      await conn.query('UPDATE snow_poker_tables SET state = ?, updated_at = UTC_TIMESTAMP(3) WHERE id = ?', [JSON.stringify(lk.t), roulette.ID]);
+      await rouletteSaveState(conn, lk.t);
       return {};
     }, { before: async (conn) => { lk = await lockRoulette(conn); return lk; } });
     if (res.fail) return send(reply, req.snow, res);
@@ -1118,6 +1149,7 @@ module.exports = async function (fastify, opts) {
         'INSERT INTO snow_gifts (season, from_char, to_char, amount, landed, secret, at_utc) VALUES (?, ?, ?, ?, ?, ?, ?)',
         [req.snow.season, req.snow.charId, to, amount, landed, secret ? 1 : 0, utc(now)]
       );
+      await payAade(conn, req.snow.season, amount - landed);
       return { landed };
     });
     return send(reply, req.snow, res, res.out ? { landed: res.out.landed } : {});

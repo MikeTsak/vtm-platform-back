@@ -100,6 +100,11 @@ async function buildSnowStats(pool, now = new Date()) {
     rows: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'], grid: grid.map((r) => r.map((m) => Math.round(m))),
   } : null;
 
+  // ΑΑΔΕ's cut: 10% of every gift and will, plus every pile left to it outright (snow_events 'will'/'aade', since 14 Dec)
+  const [[{ cut }]] = await pool.query('SELECT COALESCE(SUM(amount - landed), 0) AS cut FROM snow_gifts WHERE season = ?', [season]);
+  const [[{ piles }]] = await pool.query("SELECT COALESCE(SUM(amount), 0) AS piles FROM snow_events WHERE season = ? AND kind = 'will' AND ref = 'aade'", [season]);
+  const aade = Number(cut) + Number(piles);
+
   const sum = (k) => players.reduce((a, p) => a + p[k], 0);
   const ranked = (k) => players.filter((p) => p[k] > 0).sort((a, b) => b[k] - a[k]).map((p) => ({ c: p.c, n: p[k] }));
   const top = (k, fmt, max = 10) => ranked(k).slice(0, max).map((e) => ({ name: e.c.name, user: e.c.user, value: fmt(e.n) }));
@@ -149,6 +154,7 @@ async function buildSnowStats(pool, now = new Date()) {
         { label: 'Golden flakes caught', value: num(sum('golden')) },
         { label: 'Diablerie levels', value: num(sum('prestige')), sub: 'nobody saw anything' },
         { label: 'Gifts sent', value: num(sum('gifts')), sub: 'ΑΑΔΕ kept 10%' },
+        { label: 'ΑΑΔΕ collected', value: big(aade), sub: `${big(Number(cut))} in gift tax, ${big(Number(piles))} left to it` },
         { label: 'Advent presents', value: num(sum('advent')) },
         { label: 'The board melts on', value: DAY.format(ends) },
       ]),

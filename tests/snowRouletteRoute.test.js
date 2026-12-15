@@ -16,6 +16,7 @@ const age = async (ms) => {
   const [[row]] = await pool.query('SELECT state FROM snow_poker_tables WHERE id = ?', [R.ID]);
   const t = JSON.parse(row.state);
   t.close_ms -= ms;
+  if (t.next_ms) t.next_ms -= ms;
   await pool.query('UPDATE snow_poker_tables SET state = ? WHERE id = ?', [JSON.stringify(t), R.ID]);
 };
 const bal = async (u) => (await as(u)('GET', '/api/snow/me')).json().balance;
@@ -46,8 +47,16 @@ describe('shared roulette', () => {
     const a = (await as(ann)('POST', '/api/snow/roulette', { bets: [{ pick: 'red', bet: 1000 }, { pick: 17, bet: 500 }] })).json();
     expect(a.balance).toBeCloseTo(1e9 - 1500, -1); // the stake leaves your balance now
     expect(a.roulette).toMatchObject({ phase: 'betting', round: 1, mine: { red: 1000, 17: 500 } });
-    await as(bob)('POST', '/api/snow/roulette', { bets: [{ pick: 'red', bet: 200 }, { pick: 'black', bet: 300 }] });
+    const bobBets = { bets: [{ pick: 'red', bet: 200 }, { pick: 'black', bet: 300 }] };
+    await as(bob)('POST', '/api/snow/roulette', bobBets);
+    // taking your chips back before close: the stake returns, you vanish from the table
+    expect((await as(bob)('POST', '/api/snow/roulette', { action: 'cancel' })).json()).toMatchObject({ roulette: { players: [{ name: 'Ann' }] } });
+    expect(await bal(bob)).toBeCloseTo(1e9, -1);
+    expect((await as(bob)('POST', '/api/snow/roulette', { action: 'cancel' })).statusCode).toBe(409);
+    await as(bob)('POST', '/api/snow/roulette', bobBets);
     const v = (await as(bob)('GET', '/api/snow/roulette')).json().roulette;
+    expect(v.players[0]).toMatchObject({ name: 'Ann', lines: { red: 1000, 17: 500 } }); // everybody's chips are public
+    expect(v.feed).toEqual([{ name: 'Ann', amount: 1500, pick: 'red', more: 1 }, { name: 'Bob', amount: 500, pick: 'black', more: 1 }]);
     expect(v.spots).toEqual({ red: 1200, 17: 500, black: 300 });
     expect(v.players.map((p) => [p.name, p.total, p.me])).toEqual([['Ann', 1500, false], ['Bob', 500, true]]);
     expect(v).not.toHaveProperty('n');
@@ -80,10 +89,13 @@ describe('shared roulette', () => {
   });
 
   it('a new round clears the old result, and betting again pays your last round on the spot', async () => {
+    expect((await as(bob)('POST', '/api/snow/roulette', { bets: [{ pick: 'even', bet: 400 }] })).statusCode).toBe(409); // the results are still up
+    await age(R.RESULT_MS); // ...then the next round opens by itself
+    expect((await as(bob)('GET', '/api/snow/roulette')).json().roulette).toMatchObject({ phase: 'betting', round: 2, players: [] });
     const b = await as(bob)('POST', '/api/snow/roulette', { bets: [{ pick: 'even', bet: 400 }] });
     expect(b.json().roulette).toMatchObject({ phase: 'betting', round: 2, mine: { even: 400 } });
     expect(b.json().roulette).not.toHaveProperty('result');
-    await age(R.BET_MS + R.SPIN_MS + 1); // round 2 is over, nobody polled
+    await age(R.BET_MS + R.SPIN_MS + R.RESULT_MS + 1); // round 2 is over and round 3 already open, nobody polled
     const before = await bal(bob);
     const again = (await as(bob)('POST', '/api/snow/roulette', { bets: [{ pick: 'odd', bet: 100 }] })).json(); // settles round 2 (yours, in memory), opens round 3
     expect(again.roulette).toMatchObject({ phase: 'betting', round: 3, history: expect.any(Array) });
@@ -103,5 +115,14 @@ describe('shared roulette', () => {
     expect((await as(ann)('GET', '/api/snow/roulette')).statusCode).toBe(404); // over: the closed casino is a plain 404 again
     const [[{ c }]] = await pool.query("SELECT COUNT(*) AS c FROM snow_casino_bets WHERE game = 'roulette'");
     expect(c).toBe(4);
+  });
+
+  it('a round that opens by itself and gets no bets goes back to idle without a spin', () => {
+    const t = R.newTable();
+    Object.assign(t, { phase: 'result', next_ms: 1000, history: [5], round: 4 });
+    R.tick(t, 1000);
+    expect(t).toMatchObject({ phase: 'betting', round: 5, close_ms: 1000 + R.BET_MS });
+    expect(R.tick(t, 1000 + R.BET_MS)).toEqual([]);
+    expect(t).toMatchObject({ phase: 'idle', n: null, history: [5] });
   });
 });
