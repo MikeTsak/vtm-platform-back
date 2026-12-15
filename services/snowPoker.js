@@ -10,14 +10,20 @@ const TURN_MS = 25_000; // to act, then you check or fold
 const SHOW_MS = 6_000; // the result stays up before the next deal
 const IDLE_MS = 120_000; // no word from your browser this long: you leave at the hand's end
 const OUT_AFTER = 2; // timeouts in a row sit you out
-// Stakes span a thousand to quadrillions, so there is a table per order of magnitude.
+// Stakes from a million to a quadrillion, the big blind of each table (user 12-15: this
+// ladder, no table under a million). A table's row keeps the stakes it was made with until
+// it is empty (routes/snow.js lockTable), so a change never moves stakes under a seated player.
 const TABLES = [
-  { id: 1, name: 'Το Καταφύγιο', bb: 1e3 },
-  { id: 2, name: 'Η Σάλα', bb: 1e6 },
+  { id: 1, name: 'Το Καταφύγιο', bb: 1e6 },
+  { id: 2, name: 'Η Σάλα', bb: 5e8 },
   { id: 3, name: 'Το Δωμάτιο των Giovanni', bb: 1e9 },
-  { id: 4, name: 'Η Κρύπτη', bb: 1e12 },
-  { id: 5, name: 'Το Τραπέζι του Mike', bb: 1e15 },
+  { id: 4, name: 'Η Κρύπτη', bb: 5e11 },
+  { id: 5, name: 'Το Ελύσιο', bb: 5e13 },
+  { id: 6, name: 'Το Τραπέζι του Mike', bb: 1e15 },
 ];
+const GAME = 'poker'; // snow_casino_bets.game of a cash-out
+const STAT = 'poker_hands';
+const SEQ_FREE = [];
 const MIN_BUYIN_BB = 20;
 const HAND_NAMES = ['Ψηλό φύλλο', 'Ζευγάρι', 'Δύο ζευγάρια', 'Τρία ίδια', 'Κέντα', 'Χρώμα', 'Φουλ', 'Καρέ', 'Κέντα χρώμα'];
 
@@ -321,6 +327,6 @@ function view(t, c, now) {
 }
 
 module.exports = {
-  SEATS, TURN_MS, SHOW_MS, IDLE_MS, TABLES, MIN_BUYIN_BB, HAND_NAMES,
+  SEATS, TURN_MS, SHOW_MS, IDLE_MS, TABLES, MIN_BUYIN_BB, HAND_NAMES, GAME, STAT, SEQ_FREE,
   newTable, shuffle, score5, best, sit, startHand, act, options, stand, tick, view, handRecord,
 };

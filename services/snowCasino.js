@@ -83,17 +83,42 @@ const ROULETTE_BETS = {
   col2: { x: 3, wins: (n) => n > 0 && n % 3 === 2 },
   col3: { x: 3, wins: (n) => n > 0 && n % 3 === 0 },
 };
-// pick: one of ROULETTE_BETS, or a number 0..36 (straight up, x36)
+// Inside bets on the lines between numbers (user 12-14): split, street, corner,
+// six line, and with the zero the two trios and the first four. Key = the
+// numbers covered, ascending, joined by '-' ("1-2", "0-2-3", "31-32-33-34-35-36").
+// A bet on k numbers returns 36/k (stake included): 18, 12, 9, 6, same 36/37 as a straight.
+const INSIDE = (() => {
+  const s = new Set();
+  const add = (...ns) => s.add(ns.join('-'));
+  for (let n = 1; n <= 36; n++) {
+    if (n % 3 !== 0) add(n, n + 1); // side by side in a row
+    if (n <= 33) add(n, n + 3); // one above the other in a column
+    if (n % 3 === 1) add(n, n + 1, n + 2); // street
+    if (n % 3 !== 0 && n <= 32) add(n, n + 1, n + 3, n + 4); // corner
+    if (n % 3 === 1 && n <= 31) add(n, n + 1, n + 2, n + 3, n + 4, n + 5); // six line
+  }
+  add(0, 1); add(0, 2); add(0, 3); add(0, 1, 2); add(0, 2, 3); add(0, 1, 2, 3);
+  return s;
+})();
+// pick: one of ROULETTE_BETS, a number 0..36 (straight up, x36), or an INSIDE key
 function validRoulettePick(pick) {
   if (typeof pick === 'string' && Object.hasOwn(ROULETTE_BETS, pick)) return pick;
+  if (typeof pick === 'string' && /^\d{1,2}(-\d{1,2}){1,5}$/.test(pick)) {
+    const key = pick.split('-').map(Number).sort((a, b) => a - b).join('-');
+    return INSIDE.has(key) ? key : null;
+  }
   const n = Number(pick);
   return Number.isInteger(n) && n >= 0 && n <= 36 ? n : null;
 }
-const rouletteX = (pick, n) => (typeof pick === 'number' ? (n === pick ? 36 : 0) : (ROULETTE_BETS[pick].wins(n) ? ROULETTE_BETS[pick].x : 0));
+function rouletteX(pick, n) {
+  if (typeof pick === 'number') return n === pick ? 36 : 0;
+  if (INSIDE.has(pick)) { const ns = pick.split('-').map(Number); return ns.includes(n) ? 36 / ns.length : 0; }
+  return ROULETTE_BETS[pick].wins(n) ? ROULETTE_BETS[pick].x : 0;
+}
 // [{ pick, bet }] -> the same list, chips on one spot merged; null if any spot or chip is bad.
-// At most every spot on the table (37 numbers + 12 outside).
+// At most every spot on the table (37 numbers, 12 outside, the inside bets).
 function rouletteBets(list, minBet = MIN_BET) {
-  if (!Array.isArray(list) || !list.length || list.length > 49) return null;
+  if (!Array.isArray(list) || !list.length || list.length > 49 + INSIDE.size) return null;
   const by = new Map();
   for (const x of list) {
     const pick = validRoulettePick(x?.pick);
@@ -104,11 +129,12 @@ function rouletteBets(list, minBet = MIN_BET) {
   return [...by].map(([pick, bet]) => ({ pick, bet }));
 }
 // one ball for every bet; payout is the total back (stakes of winning bets included)
-function playRoulette(bets, r = rnd) {
-  const n = r(37);
+function rouletteLines(bets, n) {
   const lines = bets.map((b) => ({ ...b, x: rouletteX(b.pick, n) }));
   return { n, color: n === 0 ? 'green' : RED.has(n) ? 'red' : 'black', bets: lines, payout: lines.reduce((t, b) => t + b.bet * b.x, 0) };
 }
+const rouletteSpin = (r = rnd) => r(37);
+const playRoulette = (bets, r = rnd) => rouletteLines(bets, rouletteSpin(r));
 
 // ── Ο Τροχός της Πάρνηθας: 28 segments, return ~94.6%.
 const WHEEL = [0, 1.5, 0, 2, 0, 1.5, 0, 3, 0, 1.5, 0, 2, 0, 5, 0, 1.5, 0, 2, 0, 1.5, 0, 2, 1.5, 0, 0, 1.5, 0, 0];
@@ -124,10 +150,15 @@ function playRouse(n, r = rnd) {
   return { dice, x: dice.every((d) => d >= 6) ? ROUSE_EDGE * 2 ** n : 0 };
 }
 
-// ── Blackjack against Mike: infinite shoe, dealer stands on all 17s,
-// blackjack pays 3:2, double on the first two cards, no split, no insurance.
-// The hand lives in stats.bj between requests; the hole card never leaves the
-// server until the hand ends.
+// ── Blackjack against Handro: infinite shoe, dealer stands on all 17s,
+// blackjack pays 3:2. Double on any first two cards (after a split too, not on
+// split aces); split one pair once (same value: any two tens), split aces get
+// one card each and 21 there is not blackjack; insurance (half the stake, pays
+// 2:1) when his up card is an Ace, before he peeks. A ten up: he peeks at once.
+// The table lives in stats.bj between requests; the hole card never leaves the
+// server until the round ends.
+//   { v: 2, bet, d: [cards], hands: [{ c: [cards], bet, dbl?, done? }], at, phase: 'insure'|'play', ins }
+//   ins: null = not offered, 0 = declined, n = the insurance stake
 const card = (r = rnd) => r(52); // rank = c % 13 (0 = Ace .. 12 = King), suit = c / 13
 function handValue(cards) {
   let v = 0; let aces = 0;
@@ -139,39 +170,105 @@ function handValue(cards) {
   return v;
 }
 const isBlackjack = (cards) => cards.length === 2 && handValue(cards) === 21;
+const tenValue = (c) => Math.min(10, (c % 13) + 1);
 
-// returns { hand, done, x } ; x = total return on the stake (stake includes a double)
+// Hands dealt before split/insurance existed ({ bet, p, d, dbl }): read as one hand.
+function bjTable(t) {
+  if (!t) return null;
+  if (t.v === 2) return t;
+  return { v: 2, bet: t.bet, d: t.d, hands: [{ c: t.p, bet: t.bet, dbl: !!t.dbl }], at: 0, phase: 'play', ins: null };
+}
+const bjStake = (t) => t.hands.reduce((a, h) => a + h.bet * (h.dbl ? 2 : 1), 0) + (t.ins || 0);
+const canSplit = (t) => t.phase === 'play' && t.hands.length === 1 && t.hands[0].c.length === 2
+  && tenValue(t.hands[0].c[0]) === tenValue(t.hands[0].c[1]);
+const canDouble = (t) => t.phase === 'play' && t.hands[t.at]?.c.length === 2 && !t.hands[t.at].aces;
+
+// The round is over: what comes back, all hands and the insurance together.
+// x = total return over everything staked (a lone blackjack: 2.5).
+function bjEnd(t, r, dealerPlays) {
+  if (dealerPlays) while (handValue(t.d) < 17) t.d.push(card(r));
+  const dv = handValue(t.d);
+  const dbj = isBlackjack(t.d);
+  const lone = t.hands.length === 1;
+  let payout = t.ins && dbj ? t.ins * 3 : 0;
+  for (const h of t.hands) {
+    const pv = handValue(h.c);
+    const pbj = lone && isBlackjack(h.c);
+    h.x = pbj ? (dbj ? 1 : 2.5) : dbj || pv > 21 ? 0 : dv > 21 || pv > dv ? 2 : pv === dv ? 1 : 0;
+    payout += h.bet * (h.dbl ? 2 : 1) * h.x;
+  }
+  const stake = bjStake(t);
+  return { hand: t, done: true, stake, payout, x: payout / stake };
+}
+// A split round's log rows, one per hand (insurance rides on the first), so each hand counts as a bet.
+// Stakes and payouts add up to the round's bjEnd totals.
+function bjRows(t) {
+  const dbj = isBlackjack(t.d);
+  return t.hands.map((h, i) => {
+    const ins = i === 0 ? t.ins || 0 : 0;
+    const stake = h.bet * (h.dbl ? 2 : 1);
+    return ['blackjack', stake + ins, stake * h.x + (ins && dbj ? ins * 3 : 0),
+      { split: true, hand: i + 1, c: h.c, d: t.d, dbl: !!h.dbl, x: h.x, ...(ins ? { ins } : {}) }];
+  });
+}
+// He peeks under an Ace or a ten. Blackjack on either side ends the round.
+function bjPeek(t, r) {
+  t.phase = 'play';
+  if (isBlackjack(t.d) || isBlackjack(t.hands[0].c)) return bjEnd(t, r, false);
+  return { hand: t, done: false };
+}
+// The hand in play is finished: move to the next, or he plays and the round ends.
+function bjNext(t, r) {
+  t.hands[t.at].done = true;
+  while (t.at < t.hands.length && t.hands[t.at].done) {
+    t.at += 1;
+    const h = t.hands[t.at];
+    if (h && handValue(h.c) === 21) h.done = true; // nothing to decide on 21
+  }
+  if (t.at < t.hands.length) return { hand: t, done: false };
+  t.at = t.hands.length - 1;
+  return bjEnd(t, r, t.hands.some((h) => handValue(h.c) <= 21));
+}
+
+// returns { hand, done } and, when done, { stake, payout, x }
 function bjDeal(bet, r = rnd) {
-  const hand = { bet, p: [card(r), card(r)], d: [card(r), card(r)] };
-  return bjCheck(hand, r, true);
+  const p = [card(r), card(r)];
+  const d = [card(r), card(r)];
+  const t = { v: 2, bet, d, hands: [{ c: p, bet }], at: 0, phase: 'play', ins: null };
+  if (d[0] % 13 === 0) { t.phase = 'insure'; return { hand: t, done: false }; }
+  return bjPeek(t, r);
 }
-function bjCheck(hand, r, first = false) {
-  const pv = handValue(hand.p);
-  if (first) {
-    const pb = isBlackjack(hand.p); const db = isBlackjack(hand.d);
-    if (pb || db) return { hand, done: true, x: pb && db ? 1 : pb ? 2.5 : 0 };
+// action: insure | noinsure | hit | stand | double | split. null = not allowed now.
+// The caller takes the extra stake for insure (t.bet / 2), double and split (the hand's bet) first.
+function bjAct(t, action, r = rnd) {
+  if (t.phase === 'insure') {
+    if (action === 'insure') { t.ins = t.bet / 2; return bjPeek(t, r); }
+    if (action === 'noinsure') { t.ins = 0; return bjPeek(t, r); }
+    if (!['hit', 'stand', 'double', 'split'].includes(action)) return null;
+    t.ins = 0; // played on without answering: declined
+    const peek = bjPeek(t, r);
+    if (peek.done) return peek;
   }
-  if (pv > 21) return { hand, done: true, x: 0 };
-  return { hand, done: false };
-}
-function bjDealerPlays(hand, r) {
-  while (handValue(hand.d) < 17) hand.d.push(card(r));
-  const pv = handValue(hand.p); const dv = handValue(hand.d);
-  return { hand, done: true, x: dv > 21 || pv > dv ? 2 : pv === dv ? 1 : 0 };
-}
-function bjAct(hand, action, r = rnd) {
+  const h = t.hands[t.at];
   if (action === 'hit') {
-    hand.p.push(card(r));
-    const res = bjCheck(hand, r);
-    if (res.done || handValue(hand.p) < 21) return res;
-    return bjDealerPlays(hand, r); // 21: nothing left to do
+    if (h.aces) return null;
+    h.c.push(card(r));
+    return handValue(h.c) >= 21 ? bjNext(t, r) : { hand: t, done: false };
   }
-  if (action === 'stand') return bjDealerPlays(hand, r);
+  if (action === 'stand') return bjNext(t, r);
   if (action === 'double') {
-    hand.p.push(card(r));
-    hand.dbl = true;
-    const res = bjCheck(hand, r);
-    return res.done ? res : bjDealerPlays(hand, r);
+    if (!canDouble(t)) return null;
+    h.c.push(card(r));
+    h.dbl = true;
+    return bjNext(t, r);
+  }
+  if (action === 'split') {
+    if (!canSplit(t)) return null;
+    const aces = h.c[0] % 13 === 0;
+    t.hands = [{ c: [h.c[0], card(r)], bet: h.bet, aces }, { c: [h.c[1], card(r)], bet: h.bet, aces }];
+    t.at = 0;
+    if (aces) { t.hands[1].done = true; return bjNext(t, r); } // one card each, no more
+    return handValue(t.hands[0].c) === 21 ? bjNext(t, r) : { hand: t, done: false };
   }
   return null;
 }
@@ -185,6 +282,6 @@ function parseDays(raw) {
 }
 
 module.exports = {
-  MIN_BET, SLOTS, slotPay, playSlots, ROULETTE_BETS, RED, validRoulettePick, rouletteBets, playRoulette,
-  WHEEL, playWheel, ROUSE_EDGE, playRouse, handValue, isBlackjack, bjDeal, bjAct, parseDays,
+  MIN_BET, SLOTS, slotPay, playSlots, ROULETTE_BETS, RED, validRoulettePick, rouletteBets, rouletteLines, rouletteSpin, playRoulette,
+  WHEEL, playWheel, ROUSE_EDGE, playRouse, handValue, isBlackjack, bjDeal, bjAct, bjTable, bjStake, bjRows, canSplit, canDouble, INSIDE, parseDays,
 };

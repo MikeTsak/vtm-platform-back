@@ -23,7 +23,11 @@ const { buildSnowStats } = require('../services/snowStats');
 const { buildFeed } = require('../services/snowFeed');
 const casino = require('../services/snowCasino');
 const poker = require('../services/snowPoker');
+const bjm = require('../services/snowBlackjack');
+const roulette = require('../services/snowRoulette');
 
+// SNOW_CACHE_MS (read per call) overrides the short per-process caches below; tests set 0.
+const cacheMs = (dflt) => (process.env.SNOW_CACHE_MS === undefined ? dflt : Number(process.env.SNOW_CACHE_MS));
 const AWAY_REPORT_SECS = 300; // "while you were away" shows after 5 minutes gone
 
 module.exports = async function (fastify, opts) {
@@ -41,6 +45,10 @@ module.exports = async function (fastify, opts) {
     if ((await getSetting('snow_enabled', 'false')) !== 'true') {
       return reply.code(403).send({ error: 'The snow has stopped falling.' });
     }
+    // Every click (1/s per player) passes through here: after the first lookup the
+    // player's identity is reused for 30 s instead of costing ~4 pool queries each time.
+    const hit = gateCache.get(req.user.id);
+    if (hit && Date.now() - hit.at < cacheMs(30000) && hit.snow.season === game.seasonKey()) { req.snow = { ...hit.snow }; return; }
     const [[ch]] = await pool.query('SELECT id, is_hidden FROM characters WHERE user_id = ? ORDER BY id LIMIT 1', [req.user.id]);
     // Admins have no character: they get a practice row keyed -user_id, which no
     // board/clan/gift query can reach (they all JOIN characters), and can't gift.
@@ -53,7 +61,9 @@ module.exports = async function (fastify, opts) {
       : { season: game.seasonKey(), charId: -req.user.id, hidden: true, practice: true };
     if (ch) await adoptRetiredSave(req.user.id, req.snow);
     await pool.query('INSERT IGNORE INTO snow_game (season, character_id) VALUES (?, ?)', [req.snow.season, req.snow.charId]);
+    gateCache.set(req.user.id, { at: Date.now(), snow: req.snow });
   };
+  const gateCache = new Map(); // ponytail: grows by one entry per player; fine at this scale
   // The snow save belongs to the player, not the character: when a character
   // dies or retires (services/characterRetirement.js frees characters.user_id
   // and sets retired_user_id), the player's next character takes the old save
@@ -212,19 +222,28 @@ module.exports = async function (fastify, opts) {
     }
   }
 
-  async function view(ids, s, now, fresh = []) {
-    const [board] = await pool.query(
+  // The leaderboard is the same for everyone and every click response carries it,
+  // so one query per season per 3 s (shared promise: no stampede) instead of one
+  // per click. Rank is counted from it, so it can lag by those seconds.
+  const boardCache = new Map();
+  function boardRows(season) {
+    const hit = boardCache.get(season);
+    if (hit && Date.now() - hit.at < cacheMs(3000)) return hit.p;
+    const p = pool.query(
       `SELECT g.character_id, g.total, g.tool, c.name
          FROM snow_game g JOIN ${game.CHARS_SQL} c ON c.id = g.character_id
         WHERE g.season = ? AND g.total > 0 AND ${game.activeSql()}
         ORDER BY g.total DESC, g.character_id`, // everyone in play, not just a top 10 (user 12-15)
-      [ids.season]
-    );
-    const [[{ ahead }]] = await pool.query(
-      `SELECT COUNT(*) AS ahead FROM snow_game g JOIN ${game.CHARS_SQL} c ON c.id = g.character_id
-        WHERE g.season = ? AND g.total > ? AND ${game.activeSql()}`,
-      [ids.season, s.total]
-    );
+      [season]
+    ).then(([rows]) => rows);
+    boardCache.set(season, { at: Date.now(), p });
+    p.catch(() => boardCache.delete(season));
+    return p;
+  }
+
+  async function view(ids, s, now, fresh = []) {
+    const board = await boardRows(ids.season);
+    const ahead = board.filter((b) => Number(b.total) > s.total).length;
     const buff = game.buffActive(s, now);
     const advent = game.adventToday(now);
     const giftWait = Math.max(0, Math.ceil(((Number(s.stats.gift_ms) || 0) + game.GIFT_COOLDOWN_SECS * 1000 - now) / 1000));
@@ -299,7 +318,16 @@ module.exports = async function (fastify, opts) {
     const res = await withRow(req.snow, () => {});
     const away = res.made.secs >= AWAY_REPORT_SECS && res.made.amount >= 1
       ? { secs: Math.round(res.made.secs), amount: res.made.amount } : null;
-    return send(reply, req.snow, res, { away });
+    // Gifts not yet shown: who sent them (null for a secret admirer, never leaked), then marked seen.
+    const [inbox] = await pool.query(
+      `SELECT gf.id, gf.landed, gf.will, IF(gf.secret, NULL, c.name) AS from_name
+         FROM snow_gifts gf LEFT JOIN ${game.CHARS_SQL} c ON c.id = gf.from_char
+        WHERE gf.season = ? AND gf.to_char = ? AND gf.seen = 0 ORDER BY gf.id`,
+      [req.snow.season, req.snow.charId]
+    );
+    if (inbox.length) await pool.query('UPDATE snow_gifts SET seen = 1 WHERE id IN (?)', [inbox.map((r) => r.id)]);
+    const gifts = inbox.map((r) => ({ from: r.from_name, landed: Number(r.landed), ...(r.will ? { will: true } : {}) }));
+    return send(reply, req.snow, res, { away, gifts });
   });
 
   // A batch of clicks on the snowball. Clicks feed the Hunger; too many wake the Beast.
@@ -441,12 +469,44 @@ module.exports = async function (fastify, opts) {
   });
 
   // Diablerie: give up snow, helpers, upgrades and tools for permanent levels.
-  // The season total (the board) is kept.
+  // The season total (the board) is kept. Optional `heir` (a character id): the
+  // snow you hold is left to them in a will instead of vanishing, minus the same
+  // ΑΑΔΕ cut as a gift (no 10% cap or cooldown: it is everything, once per Diablerie).
+  // Lands in their balance only, never their board total.
   fastify.post('/api/snow/diablerie', pre, async (req, reply) => {
-    const res = await withRow(req.snow, (s, now) => {
+    const toAade = req.body?.heir === 'aade'; // the whole pile to the tax office: same loss as no heir, but on the record
+    const heir = toAade || req.body?.heir == null || req.body.heir === '' ? null : Number(req.body.heir);
+    if (heir !== null) {
+      if (req.snow.practice || req.snow.admin) return reply.code(403).send({ error: 'Storyteller snow stays with the Storytellers.' });
+      if (!Number.isInteger(heir) || heir <= 0 || heir === req.snow.charId) return reply.code(400).send({ error: 'Pick someone else.' });
+    }
+    const res = await withRow(req.snow, async (s, now, conn) => {
       if (!s.unlocked) return LOCKED;
       const next = game.prestigeFor(s.total);
       if (next <= s.prestige) return { fail: { code: 409, error: 'Not enough blood for Diablerie yet.' } };
+      let will = null;
+      if (heir !== null) {
+        const left = Math.floor(s.balance);
+        if (left < game.GIFT_MIN) return { fail: { code: 409, error: `You hold too little snow to leave a will (at least ${game.GIFT_MIN}).` } };
+        const landed = Math.floor(left * (1 - game.GIFT_TAX));
+        const [r] = await conn.query(
+          `UPDATE snow_game g JOIN ${game.CHARS_SQL} c ON c.id = g.character_id
+              SET g.balance = g.balance + ?
+            WHERE g.season = ? AND g.character_id = ? AND g.last_golden_at IS NOT NULL AND ${game.activeSql()}`,
+          [landed, req.snow.season, heir]
+        );
+        if (!r.affectedRows) return { fail: { code: 404, error: 'They have not found the snow game yet.' } };
+        await conn.query(
+          'INSERT INTO snow_gifts (season, from_char, to_char, amount, landed, secret, will, at_utc) VALUES (?, ?, ?, ?, ?, 0, 1, ?)',
+          [req.snow.season, req.snow.charId, heir, left, landed, utc(now)]
+        );
+        game.bump(s, 'wills');
+        s.log('will', heir, left);
+        will = landed;
+      } else if (toAade && s.balance >= 1) {
+        game.bump(s, 'aade_wills');
+        s.log('will', 'aade', Math.floor(s.balance));
+      }
       const keep = game.hasPerk(s, 'keep_helpers') ? 0.05 : 0;
       const helpers = game.parseHelpers(Object.fromEntries(Object.entries(s.helpers).map(([id, n]) => [id, Math.floor(n * keep)])));
       Object.assign(s, {
@@ -454,9 +514,9 @@ module.exports = async function (fastify, opts) {
         buff: null, buff_until_ms: null, hunger: 0, hunger_ms: now, beast_until_ms: null, halt_until_ms: null,
       });
       s.log('diablerie', next, s.total);
-      return {};
+      return { will };
     });
-    return send(reply, req.snow, res);
+    return send(reply, req.snow, res, res.out?.will ? { will: res.out.will } : {});
   });
 
   // The Blood Bond shop: spend Diablerie levels (blood) on permanent perks.
@@ -480,8 +540,18 @@ module.exports = async function (fastify, opts) {
   // ── Mike's Casino (services/snowCasino.js) ──
   const casinoDays = async () => casino.parseDays(await getSetting('snow_casino_days', '[]'));
   const casinoOpenOn = (days, now) => days.includes(game.athens(now).date);
-  // The open hand shows the dealer's first card only.
-  const bjOut = (h) => h && { bet: h.bet, dbl: !!h.dbl, p: h.p, d: [h.d[0]], pv: casino.handValue(h.p) };
+  // The open round shows the dealer's first card only. p/pv/dbl = the hand in
+  // play, for pages loaded before split existed.
+  const bjHands = (t) => t.hands.map((h) => ({ c: h.c, bet: h.bet, dbl: !!h.dbl, done: !!h.done, pv: casino.handValue(h.c), ...(h.x != null ? { x: h.x } : {}) }));
+  const bjOut = (raw) => {
+    const t = casino.bjTable(raw);
+    if (!t) return null;
+    const cur = t.hands[t.at];
+    return {
+      bet: t.bet, dbl: !!cur.dbl, p: cur.c, d: [t.d[0]], pv: casino.handValue(cur.c),
+      hands: bjHands(t), at: t.at, phase: t.phase, ins: t.ins, can: { split: casino.canSplit(t), double: casino.canDouble(t) },
+    };
+  };
   async function casinoView(s, now) {
     const days = await casinoDays();
     const open = casinoOpenOn(days, now);
@@ -535,25 +605,43 @@ module.exports = async function (fastify, opts) {
       };
 
       if (b.game === 'blackjack') {
-        let r;
+        let r = null;
         if (b.action === 'deal') {
           if (hand) return fail(409, 'Finish the hand on the table first.');
-          const t = takeBet(); if (t.fail) return t;
-          r = casino.bjDeal(t.bet);
+          const tk = takeBet(); if (tk.fail) return tk;
+          r = casino.bjDeal(tk.bet);
         } else {
-          if (!hand) return fail(409, 'No hand on the table.');
-          if (!['hit', 'stand', 'double'].includes(b.action)) return fail(400, 'Unknown move.');
-          if (b.action === 'double') {
-            if (hand.p.length !== 2) return fail(409, 'You can only double on your first two cards.');
-            if (hand.bet > s.balance) return fail(409, 'Not enough snow to double.');
-            s.balance -= hand.bet;
+          const t = casino.bjTable(hand);
+          if (!t) return fail(409, 'No hand on the table.');
+          if (!['hit', 'stand', 'double', 'split', 'insure', 'noinsure'].includes(b.action)) return fail(400, 'Unknown move.');
+          // playing on while insurance is offered declines it (pages from before insurance existed)
+          if (t.phase === 'insure' && !['insure', 'noinsure'].includes(b.action)) {
+            const peek = casino.bjAct(t, 'noinsure');
+            if (peek.done) r = peek;
           }
-          r = casino.bjAct(hand, b.action);
+          if (!r) {
+            const h = t.hands[t.at];
+            const ok = { insure: t.phase === 'insure', noinsure: t.phase === 'insure', double: casino.canDouble(t), split: casino.canSplit(t), hit: t.phase === 'play' && !h.aces, stand: t.phase === 'play' };
+            if (!ok[b.action]) return fail(409, b.action === 'split' ? 'Only a first pair splits, once.' : b.action === 'double' ? 'You can only double on two cards.' : 'Not now.');
+            const extra = b.action === 'insure' ? t.bet / 2 : ['double', 'split'].includes(b.action) ? h.bet : 0;
+            if (extra > s.balance) return fail(409, 'Not enough snow for that.');
+            s.balance -= extra;
+            r = casino.bjAct(t, b.action);
+            if (!r) return fail(409, 'Not now.');
+          }
         }
         if (!r.done) { s.stats.bj = r.hand; return { casino: { game: 'blackjack' } }; }
         delete s.stats.bj;
-        const set = casinoSettle(s, 'blackjack', r.hand.bet * (r.hand.dbl ? 2 : 1), r.x, undefined, { p: r.hand.p, d: r.hand.d, dbl: !!r.hand.dbl, x: r.x });
-        return { casino: { game: 'blackjack', ...set, x: r.x, hand: { ...r.hand, pv: casino.handValue(r.hand.p), dv: casino.handValue(r.hand.d) } } };
+        const t = r.hand;
+        const first = t.hands[0];
+        const set = casinoSettle(s, 'blackjack', r.stake, r.x, r.payout, { hands: bjHands(t), d: t.d, ins: t.ins, x: r.x });
+        if (t.hands.length > 1) s.bets.splice(-1, 1, ...casino.bjRows(t)); // a split round logs one bet per hand
+        return {
+          casino: {
+            game: 'blackjack', ...set, x: r.x,
+            hand: { p: first.c, d: t.d, dbl: !!first.dbl, pv: casino.handValue(first.c), dv: casino.handValue(t.d), hands: bjHands(t), ins: t.ins, dbj: casino.isBlackjack(t.d) },
+          },
+        };
       }
 
       let play;
@@ -577,7 +665,8 @@ module.exports = async function (fastify, opts) {
       const t = takeBet(); if (t.fail) return t;
       const r = play();
       const { x: _x, ...detail } = r;
-      return { casino: { game: b.game, ...r, ...casinoSettle(s, b.game === 'slots' ? `slots_${b.machine}` : b.game, t.bet, r.x, undefined, detail) } };
+      if (b.game === 'slots') detail.machine = b.machine; // the game column is VARCHAR(16): "slots_disciplines" did not fit
+      return { casino: { game: b.game, ...r, ...casinoSettle(s, b.game, t.bet, r.x, undefined, detail) } };
     });
     return send(reply, req.snow, res, res.out?.casino ? { played: res.out.casino } : {});
   });
@@ -588,27 +677,39 @@ module.exports = async function (fastify, opts) {
   // Chips leave your balance when you sit and come back when you stand up (or
   // are stood up: away, broke, or the casino closed); only then does the
   // session's net move your total, as every other game does.
-  const pokerDef = (id) => poker.TABLES.find((x) => x.id === Number(id));
+  // The blackjack tables (services/snowBlackjack.js, ids from 101) live beside them in the
+  // same table and run through the same helpers: kindOf(id) says which rules a row follows.
+  const SVCS = [poker, bjm];
+  const kindOf = (id) => {
+    for (const svc of SVCS) { const def = svc.TABLES.find((x) => x.id === Number(id)); if (def) return { svc, def }; }
+    return null;
+  };
+  const pokerDef = (id) => kindOf(id)?.def;
   // Lock first, insert only if missing: an INSERT IGNORE that hits the existing
   // row takes a shared lock, and two polls holding it both wait for the
   // exclusive one (a deadlock every few polls at a busy table). The rows are
   // made once at boot, so the insert below is only a fallback.
   const seedTables = () => pool.query('INSERT IGNORE INTO snow_poker_tables (id, state, updated_at) VALUES ?',
-    [poker.TABLES.map((d) => [d.id, JSON.stringify(poker.newTable(d)), new Date(0)])]).catch(() => {});
+    [SVCS.flatMap((svc) => svc.TABLES.map((d) => [d.id, JSON.stringify(svc.newTable(d)), new Date(0)]))]).catch(() => {});
   seedTables();
   async function lockTable(conn, id) {
-    const def = pokerDef(id);
+    const { svc, def } = kindOf(id);
     let [[row]] = await conn.query('SELECT state FROM snow_poker_tables WHERE id = ? FOR UPDATE', [def.id]);
     if (!row) {
-      await conn.query('INSERT IGNORE INTO snow_poker_tables (id, state, updated_at) VALUES (?, ?, UTC_TIMESTAMP(3))', [def.id, JSON.stringify(poker.newTable(def))]);
+      await conn.query('INSERT IGNORE INTO snow_poker_tables (id, state, updated_at) VALUES (?, ?, UTC_TIMESTAMP(3))', [def.id, JSON.stringify(svc.newTable(def))]);
       [[row]] = await conn.query('SELECT state FROM snow_poker_tables WHERE id = ? FOR UPDATE', [def.id]);
     }
-    const t = JSON.parse(row.state);
-    return { t, seq0: t.seq, seen0: JSON.stringify(t.seats.map((x) => x && x.seen_ms)) };
+    let t = JSON.parse(row.state);
+    const seq0 = t.seq;
+    // new stakes or a new name take over an empty table; seated players keep theirs until they leave
+    if ((t.bb !== def.bb && t.bb !== def.min) || t.name !== def.name) {
+      if (!t.seats.some(Boolean)) t = { ...svc.newTable(def), hand_no: t.hand_no || 0, seq: (t.seq || 0) + 1 };
+    }
+    return { t, svc, seq0, seen0: JSON.stringify(t.seats.map((x) => x && x.seen_ms)) };
   }
   // Pays out a seat that left: straight SQL on the player's row (the table is
   // already locked; their save may be anyone's). Logged as one poker bet.
-  async function pokerCashOut(conn, season, tableId, seat, now) {
+  async function pokerCashOut(conn, season, tableId, seat, now, svc = poker) {
     const net = seat.stack - seat.buyin;
     await conn.query(
       `UPDATE snow_game SET balance = balance + ?, total = GREATEST(0, total + ?),
@@ -616,14 +717,14 @@ module.exports = async function (fastify, opts) {
                 '$.casino_net', COALESCE(JSON_VALUE(stats, '$.casino_net'), 0) + ?,
                 '$.casino_bets', COALESCE(JSON_VALUE(stats, '$.casino_bets'), 0) + 1,
                 '$.casino_best', GREATEST(COALESCE(JSON_VALUE(stats, '$.casino_best'), 0), ?),
-                '$.poker_hands', COALESCE(JSON_VALUE(stats, '$.poker_hands'), 0) + ?)
+                '$.${svc.STAT}', COALESCE(JSON_VALUE(stats, '$.${svc.STAT}'), 0) + ?)
         WHERE season = ? AND character_id = ?`,
       [seat.stack, net, net, net, seat.hands, season, seat.c]
     );
     const detail = { table: tableId, hands: seat.hands, won: seat.won, reason: seat.reason || 'left', minutes: Math.round((now - seat.sat_ms) / 6e3) / 10 };
     await conn.query('INSERT INTO snow_casino_bets (season, character_id, game, stake, payout, net, detail, at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [season, seat.c, 'poker', seat.buyin, seat.stack, net, JSON.stringify(detail), utc(now)]);
-    await conn.query('INSERT INTO snow_events (season, character_id, kind, ref, amount, at_utc) VALUES (?, ?, ?, ?, ?, ?)', [season, seat.c, 'casino', 'poker', net, utc(now)]);
+      [season, seat.c, svc.GAME, seat.buyin, seat.stack, net, JSON.stringify(detail), utc(now)]);
+    await conn.query('INSERT INTO snow_events (season, character_id, kind, ref, amount, at_utc) VALUES (?, ?, ?, ?, ?, ?)', [season, seat.c, 'casino', svc.GAME, net, utc(now)]);
     if (seat.sess) {
       await conn.query('UPDATE snow_poker_sessions SET cash_out = ?, hands = ?, reason = ?, left_at = ? WHERE id = ?',
         [seat.stack, seat.hands, seat.reason || 'left', utc(now), seat.sess]);
@@ -631,7 +732,7 @@ module.exports = async function (fastify, opts) {
   }
   // Time passes (snowPoker.tick), finished hands are logged, leavers paid; the row is saved if anything moved.
   async function pokerSave(conn, season, lk, now, open, extraLeft = []) {
-    const { ended, left } = poker.tick(lk.t, now, open);
+    const { ended, left } = lk.svc.tick(lk.t, now, open);
     for (const h of ended) {
       await conn.query(
         `INSERT INTO snow_poker_hands (season, table_id, hand_no, pot, players, board, winners, actions, started_at, ended_at)
@@ -639,7 +740,7 @@ module.exports = async function (fastify, opts) {
         [season, h.table, h.no, h.pot, JSON.stringify(h.players), JSON.stringify(h.board), JSON.stringify(h.winners), JSON.stringify(h.actions), utc(h.started_ms), utc(h.ended_ms)]
       );
     }
-    for (const seat of [...extraLeft, ...left]) await pokerCashOut(conn, season, lk.t.id, seat, now);
+    for (const seat of [...extraLeft, ...left]) await pokerCashOut(conn, season, lk.t.id, seat, now, lk.svc);
     const seen = JSON.stringify(lk.t.seats.map((x) => x && x.seen_ms));
     if (lk.t.seq !== lk.seq0 || seen !== lk.seen0) {
       await conn.query('UPDATE snow_poker_tables SET state = ?, updated_at = UTC_TIMESTAMP(3) WHERE id = ?', [JSON.stringify(lk.t), lk.t.id]);
@@ -672,6 +773,89 @@ module.exports = async function (fastify, opts) {
     return c?.name || 'Kindred';
   };
 
+  // ── The shared roulette (services/snowRoulette.js): one row, locked per request
+  // (table first, then the player, as poker). Stakes left the balance at the bet;
+  // at settle each payout is plain SQL on the player's row, except the player whose
+  // own request is running (their row is held, so it is paid on the in-memory save).
+  pool.query('INSERT IGNORE INTO snow_poker_tables (id, state, updated_at) VALUES (?, ?, ?)', [roulette.ID, JSON.stringify(roulette.newTable()), new Date(0)]).catch(() => {});
+  async function lockRoulette(conn) {
+    const read = async () => (await conn.query('SELECT state FROM snow_poker_tables WHERE id = ? FOR UPDATE', [roulette.ID]))[0][0];
+    let row = await read();
+    if (!row) {
+      await conn.query('INSERT IGNORE INTO snow_poker_tables (id, state, updated_at) VALUES (?, ?, UTC_TIMESTAMP(3))', [roulette.ID, JSON.stringify(roulette.newTable())]);
+      row = await read();
+    }
+    const t = JSON.parse(row.state);
+    return { t, seq0: t.seq };
+  }
+  const readRoulette = async () => {
+    const [[row]] = await pool.query('SELECT state FROM snow_poker_tables WHERE id = ?', [roulette.ID]);
+    return row ? JSON.parse(row.state) : roulette.newTable();
+  };
+  async function roulettePay(conn, t, r, now) {
+    await conn.query(
+      `UPDATE snow_game SET balance = balance + ?, total = GREATEST(0, total + ?),
+              stats = JSON_SET(COALESCE(stats, '{}'),
+                '$.casino_net', COALESCE(JSON_VALUE(stats, '$.casino_net'), 0) + ?,
+                '$.casino_bets', COALESCE(JSON_VALUE(stats, '$.casino_bets'), 0) + 1,
+                '$.casino_best', GREATEST(COALESCE(JSON_VALUE(stats, '$.casino_best'), 0), ?))
+        WHERE season = ? AND character_id = ?`,
+      [r.payout, r.net, r.net, r.net, t.season, r.c]
+    );
+    await conn.query('INSERT INTO snow_casino_bets (season, character_id, game, stake, payout, net, detail, at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [t.season, r.c, 'roulette', r.stake, r.payout, r.net, JSON.stringify({ n: t.n, round: t.round, bets: r.bets }), utc(now)]);
+    await conn.query('INSERT INTO snow_events (season, character_id, kind, ref, amount, at_utc) VALUES (?, ?, ?, ?, ?, ?)', [t.season, r.c, 'casino', 'roulette', r.net, utc(now)]);
+  }
+  async function rouletteSave(conn, lk, now) {
+    for (const r of roulette.tick(lk.t, now)) await roulettePay(conn, lk.t, r, now);
+    if (lk.t.seq !== lk.seq0) await conn.query('UPDATE snow_poker_tables SET state = ?, updated_at = UTC_TIMESTAMP(3) WHERE id = ?', [JSON.stringify(lk.t), roulette.ID]);
+  }
+  // a round nobody is watching still ends and pays (every player's /me calls this, at most every 30 s)
+  async function rouletteSweep() {
+    if (!roulette.due(await readRoulette(), Date.now())) return;
+    await pokerTx(async (conn) => { const lk = await lockRoulette(conn); await rouletteSave(conn, lk, Date.now()); });
+  }
+
+  // The table as you see it. ?gs=1 also returns your save (after a payout, for the balance).
+  fastify.get('/api/snow/roulette', pre, async (req, reply) => {
+    let t = await readRoulette();
+    const open = casinoOpenOn(await casinoDays(), Date.now());
+    if (!open && (t.phase === 'idle' || t.phase === 'result')) return reply.code(404).send({ error: 'Not found.' });
+    if (roulette.due(t, Date.now())) {
+      t = await pokerTx(async (conn) => { const lk = await lockRoulette(conn); await rouletteSave(conn, lk, Date.now()); return lk.t; });
+    }
+    const out = { roulette: roulette.view(t, req.snow.charId, Date.now()) };
+    if (!req.query?.gs) return out;
+    const r = await withRow(req.snow, () => {});
+    return { ...(await view(req.snow, r.s, r.now)), ...out };
+  });
+
+  // { bets: [{ pick, bet }] }: chips on the table for this round; the stake leaves your balance now.
+  fastify.post('/api/snow/roulette', pre, async (req, reply) => {
+    if (!casinoOpenOn(await casinoDays(), Date.now())) return reply.code(404).send({ error: 'Not found.' });
+    const list = casino.rouletteBets(req.body?.bets);
+    if (!list) return reply.code(400).send({ error: `Place your chips on the table, at least ${casino.MIN_BET} snow each.` });
+    const name = await seatName(req.snow);
+    let lk = null;
+    const res = await withRow(req.snow, async (s, now, conn) => {
+      if (!s.unlocked) return LOCKED;
+      for (const r of roulette.tick(lk.t, now)) { // the last round ended first: pay it (yours in memory, the others in SQL)
+        if (r.c === req.snow.charId) casinoSettle(s, 'roulette', r.stake, null, r.payout, { n: lk.t.n, round: lk.t.round, bets: r.bets });
+        else await roulettePay(conn, lk.t, r, now);
+      }
+      const stake = list.reduce((a, x) => a + x.bet, 0);
+      if (stake > s.balance) return { fail: { code: 409, error: 'Not enough snow for that bet.' } };
+      const err = roulette.place(lk.t, req.snow.charId, name, list, now, req.snow.season);
+      if (err) return { fail: { code: 409, error: err } };
+      s.balance -= stake;
+      s.log('roulette_bet', lk.t.round, stake);
+      await conn.query('UPDATE snow_poker_tables SET state = ?, updated_at = UTC_TIMESTAMP(3) WHERE id = ?', [JSON.stringify(lk.t), roulette.ID]);
+      return {};
+    }, { before: async (conn) => { lk = await lockRoulette(conn); return lk; } });
+    if (res.fail) return send(reply, req.snow, res);
+    return { ...(await view(req.snow, res.s, res.now)), roulette: roulette.view(lk.t, req.snow.charId, res.now) };
+  });
+
   // Nobody polling a table (everyone closed the tab, or the casino shut) must
   // not strand chips on it: any player's /me moves quiet tables on, at most
   // every 30 s per process, which stands up the absent and pays them out.
@@ -679,6 +863,7 @@ module.exports = async function (fastify, opts) {
   async function pokerSweep(season) {
     if (Date.now() - sweptAt < 30_000) return;
     sweptAt = Date.now();
+    await rouletteSweep();
     const [rows] = await pool.query(
       "SELECT id FROM snow_poker_tables WHERE updated_at < UTC_TIMESTAMP(3) - INTERVAL 20 SECOND AND state LIKE '%\"c\":%'");
     if (!rows.length) return;
@@ -689,22 +874,28 @@ module.exports = async function (fastify, opts) {
     }
   }
 
+  // The same routes serve both kinds: /api/snow/poker (Hold'em) and /api/snow/bj (blackjack
+  // tables); the table's view comes back under `key`. One table at a time, of either kind.
+  const tableRoutes = (base, svc, key) => {
+  const mine = (id) => kindOf(id)?.svc === svc;
   // the lobby: every table, how full, and where you sit
-  fastify.get('/api/snow/poker', pre, async (req, reply) => {
+  fastify.get(base, pre, async (req, reply) => {
     const open = casinoOpenOn(await casinoDays(), Date.now());
-    const at = await mySeat(req.snow.charId);
+    const seatAt = await mySeat(req.snow.charId);
+    const at = mine(seatAt) ? seatAt : null;
     if (!open && !at) return reply.code(404).send({ error: 'Not found.' });
     const [rows] = await pool.query('SELECT id, state FROM snow_poker_tables');
     const by = Object.fromEntries(rows.map((r) => [r.id, JSON.parse(r.state)]));
     return {
-      open, at, seats: poker.SEATS, min_buyin_bb: poker.MIN_BUYIN_BB,
-      tables: poker.TABLES.map((d) => ({ id: d.id, name: d.name, bb: d.bb, players: (by[d.id]?.seats || []).filter(Boolean).length })),
+      open, at, elsewhere: seatAt && !at ? seatAt : null, seats: svc.SEATS,
+      ...(svc === poker ? { min_buyin_bb: poker.MIN_BUYIN_BB } : { min_buyin: bjm.MIN_BUYIN }),
+      tables: svc.TABLES.map((d) => ({ id: d.id, name: d.name, bb: d.bb, min: d.min, players: (by[d.id]?.seats || []).filter(Boolean).length })),
     };
   });
 
   // one table as you may see it; every poll moves time on (timeouts, next hand)
-  fastify.get('/api/snow/poker/:id', pre, async (req, reply) => {
-    if (!pokerDef(req.params.id)) return reply.code(404).send({ error: 'Not found.' });
+  fastify.get(`${base}/:id`, pre, async (req, reply) => {
+    if (!mine(req.params.id)) return reply.code(404).send({ error: 'Not found.' });
     const open = casinoOpenOn(await casinoDays(), Date.now());
     if (!open && (await mySeat(req.snow.charId)) !== Number(req.params.id)) return reply.code(404).send({ error: 'Not found.' });
     return pokerTx(async (conn) => {
@@ -713,13 +904,13 @@ module.exports = async function (fastify, opts) {
       const me = lk.t.seats.find((x) => x && x.c === req.snow.charId);
       if (me) me.seen_ms = now;
       await pokerSave(conn, req.snow.season, lk, now, open);
-      return poker.view(lk.t, req.snow.charId, now);
+      return svc.view(lk.t, req.snow.charId, now);
     });
   });
 
   // { action: 'sit', seat, buy_in } | { action: 'leave' } | { action: fold|check|call|raise|allin, to, seq }
-  fastify.post('/api/snow/poker/:id', pre, async (req, reply) => {
-    if (!pokerDef(req.params.id)) return reply.code(404).send({ error: 'Not found.' });
+  fastify.post(`${base}/:id`, pre, async (req, reply) => {
+    if (!mine(req.params.id)) return reply.code(404).send({ error: 'Not found.' });
     const b = req.body || {};
     const open = casinoOpenOn(await casinoDays(), Date.now());
     const tableId = Number(req.params.id);
@@ -735,7 +926,7 @@ module.exports = async function (fastify, opts) {
         if (!Number.isFinite(buy) || buy > s.balance) return { fail: { code: 409, error: 'Not enough snow for that buy-in.' } };
         const [r] = await conn.query('INSERT INTO snow_poker_sessions (season, table_id, character_id, buy_in, sat_at) VALUES (?, ?, ?, ?, ?)',
           [req.snow.season, tableId, req.snow.charId, buy, utc(now)]);
-        const err = poker.sit(lk.t, Number(b.seat), { c: req.snow.charId, name, stack: buy, sess: r.insertId }, now);
+        const err = svc.sit(lk.t, Number(b.seat), { c: req.snow.charId, name, stack: buy, sess: r.insertId }, now);
         if (err) return { fail: { code: 409, error: err } };
         s.balance -= buy;
         s.log('poker_sit', tableId, buy);
@@ -743,7 +934,7 @@ module.exports = async function (fastify, opts) {
         return {};
       }, { before: async (conn) => { lk = await lockTable(conn, tableId); return lk; } });
       if (res.fail) return send(reply, req.snow, res);
-      return { ...(await view(req.snow, res.s, res.now)), poker: poker.view(lk.t, req.snow.charId, res.now) };
+      return { ...(await view(req.snow, res.s, res.now)), [key]: svc.view(lk.t, req.snow.charId, res.now) };
     }
     const out = await pokerTx(async (conn) => {
       const now = Date.now();
@@ -752,26 +943,30 @@ module.exports = async function (fastify, opts) {
       if (i < 0) return { code: 409, error: 'You are not at this table.' };
       lk.t.seats[i].seen_ms = now;
       if (b.action === 'leave') {
-        const seat = poker.stand(lk.t, i, now);
+        const seat = svc.stand(lk.t, i, now);
+        if (!seat) return { code: 409, error: 'Finish the round first.', view: svc.view(lk.t, req.snow.charId, now) };
         await pokerSave(conn, req.snow.season, lk, now, open, [{ ...seat, reason: 'left' }]);
-        return { view: poker.view(lk.t, req.snow.charId, now), left: { stack: seat.stack, net: seat.stack - seat.buyin } };
+        return { view: svc.view(lk.t, req.snow.charId, now), left: { stack: seat.stack, net: seat.stack - seat.buyin } };
       }
       if (b.action === 'back') { lk.t.seats[i].out = false; lk.t.seats[i].idle = 0; lk.t.seq++; }
       else {
-        if (Number(b.seq) !== lk.t.seq) return { code: 409, error: 'The table moved on. Look again.', view: poker.view(lk.t, req.snow.charId, now) };
-        const err = poker.act(lk.t, i, { type: b.action, to: b.to }, now);
-        if (err) return { code: 409, error: err, view: poker.view(lk.t, req.snow.charId, now) };
+        if (!svc.SEQ_FREE.includes(b.action) && Number(b.seq) !== lk.t.seq) return { code: 409, error: 'The table moved on. Look again.', view: svc.view(lk.t, req.snow.charId, now) };
+        const err = svc.act(lk.t, i, { type: b.action, to: b.to, amount: b.amount }, now);
+        if (err) return { code: 409, error: err, view: svc.view(lk.t, req.snow.charId, now) };
       }
       await pokerSave(conn, req.snow.season, lk, now, open);
-      return { view: poker.view(lk.t, req.snow.charId, now) };
+      return { view: svc.view(lk.t, req.snow.charId, now) };
     });
-    if (out.code) return reply.code(out.code).send({ error: out.error, poker: out.view });
+    if (out.code) return reply.code(out.code).send({ error: out.error, [key]: out.view });
     if (out.left) {
       const r = await withRow(req.snow, () => {}); // a fresh save: the chips are back in your balance
-      return { ...(await view(req.snow, r.s, r.now)), poker: out.view, left: out.left };
+      return { ...(await view(req.snow, r.s, r.now)), [key]: out.view, left: out.left };
     }
-    return { poker: out.view };
+    return { [key]: out.view };
   });
+  };
+  tableRoutes('/api/snow/poker', poker, 'poker');
+  tableRoutes('/api/snow/bj', bjm, 'table');
 
   // Admin > Snow and the admin Calendar both edit this one list.
   fastify.get('/api/admin/snow/casino-days', adminOnly, async () => ({ days: await casinoDays() }));
@@ -802,8 +997,11 @@ module.exports = async function (fastify, opts) {
     const [feed, g, days] = await Promise.all([buildFeed(pool, req.snow), goalNow(), casinoDays()]);
     if (casinoOpenOn(days, Date.now())) {
       // first in the news bar while Mike's Casino is open (only these lines say it exists)
-      feed.lines = ["Mike's Casino άνοιξε στην Πάρνηθα! Μόνο απόψε. Το σπίτι κερδίζει πάντα. Σχεδόν.",
-        "Έκτακτο: χιονισμένοι Kindred ανεβαίνουν στην Πάρνηθα. Λένε ότι ο Mike μοιράζει blackjack.", ...feed.lines];
+      const bday = game.athens(Date.now()).md === '12-15';
+      feed.lines = [bday
+        ? "Ο Mike έχει γενέθλια και το Mike's Casino άνοιξε στην Πάρνηθα! Μόνο απόψε. Η μπάνκα κερδίζει πάντα. Σχεδόν."
+        : "Mike's Casino άνοιξε στην Πάρνηθα! Μόνο απόψε. Η μπάνκα κερδίζει πάντα. Σχεδόν.",
+      'Έκτακτο: χιονισμένοι Kindred ανεβαίνουν στην Πάρνηθα. Λένε ότι ο Handro Giovanni μοιράζει blackjack και δεν χαμογελάει ποτέ.', ...feed.lines];
     }
     if (!g) return { ...feed, goal: null };
     const [progress, [[row]]] = await Promise.all([
@@ -877,15 +1075,18 @@ module.exports = async function (fastify, opts) {
     return { goal: { ...g, progress: 0 } };
   });
 
-  // Players you can gift: unlocked this season, not hidden, not you.
+  // Every active character but you. `playing` = unlocked the game this season,
+  // the only ones snow can be sent to (gifts and wills); the rest are listed so
+  // everyone is visible.
   fastify.get('/api/snow/players', pre, async (req) => {
     const [rows] = await pool.query(
-      `SELECT c.id, c.name FROM snow_game g JOIN ${game.CHARS_SQL} c ON c.id = g.character_id
-        WHERE g.season = ? AND g.last_golden_at IS NOT NULL AND ${game.activeSql()} AND c.id <> ?
+      `SELECT c.id, c.name, COALESCE(g.last_golden_at IS NOT NULL, 0) AS playing
+         FROM ${game.CHARS_SQL} c LEFT JOIN snow_game g ON g.character_id = c.id AND g.season = ?
+        WHERE ${game.activeSql()} AND c.id <> ?
         ORDER BY c.name`,
       [req.snow.season, req.snow.charId]
     );
-    return { players: rows };
+    return { players: rows.map((r) => ({ id: r.id, name: r.name, playing: !!r.playing })) };
   });
 
   // Send snow: up to GIFT_MAX_SHARE of your snow, once per cooldown; ΑΑΔΕ keeps
@@ -893,6 +1094,7 @@ module.exports = async function (fastify, opts) {
   fastify.post('/api/snow/gift', pre, async (req, reply) => {
     const to = Number(req.body?.to);
     const amount = Math.floor(Number(req.body?.amount));
+    const secret = req.body?.secret === true; // secret admirer: the receiver is never shown who
     if (req.snow.practice || req.snow.admin) return reply.code(403).send({ error: 'Storyteller snow stays with the Storytellers.' });
     if (!Number.isInteger(to) || to <= 0 || to === req.snow.charId) return reply.code(400).send({ error: 'Pick someone else.' });
     if (!Number.isFinite(amount) || amount < game.GIFT_MIN) return reply.code(400).send({ error: `Send at least ${game.GIFT_MIN} snow.` });
@@ -912,6 +1114,10 @@ module.exports = async function (fastify, opts) {
       s.stats.gift_ms = now;
       game.bump(s, 'gifts');
       s.log('gift', to, amount);
+      await conn.query(
+        'INSERT INTO snow_gifts (season, from_char, to_char, amount, landed, secret, at_utc) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [req.snow.season, req.snow.charId, to, amount, landed, secret ? 1 : 0, utc(now)]
+      );
       return { landed };
     });
     return send(reply, req.snow, res, res.out ? { landed: res.out.landed } : {});

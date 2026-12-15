@@ -222,13 +222,13 @@ async function casinoCards(pool, season, byId, award) {
   const per = new Map();
   const me = (id) => { const p = byId.get(id); if (!p) return null; if (!per.has(id)) per.set(id, { c: p.c, staked: 0, net: 0, bets: 0, best: 0, worst: 0, poker_s: 0, longest: 0, pots: 0, potsWon: 0 }); return per.get(id); };
   const games = new Map();
-  let staked = 0, net = 0;
+  let staked = 0, net = 0, payouts = 0;
   for (const b of bets) {
     const stake = Number(b.stake) || 0, n = Number(b.net) || 0;
-    staked += stake; net += n;
+    staked += stake; net += n; payouts += Number(b.payout) || 0;
     const g = gameName(b.game);
-    const gm = games.get(g) || { staked: 0, n: 0 };
-    gm.staked += stake; gm.n++; games.set(g, gm);
+    const gm = games.get(g) || { staked: 0, n: 0, net: 0 };
+    gm.staked += stake; gm.n++; gm.net += n; games.set(g, gm);
     const p = me(b.character_id);
     if (!p) continue;
     p.staked += stake; p.net += n; p.bets++;
@@ -253,9 +253,17 @@ async function casinoCards(pool, season, byId, award) {
   const all = [...per.values()];
   const rank = (k, sign = 1) => all.filter((p) => sign * p[k] > 0).sort((a, b) => sign * (b[k] - a[k])).map((p) => ({ c: p.c, n: p[k] }));
   const gamers = new Set(bets.map((b) => b.character_id));
+  const signed = (n) => `${n >= 0 ? '+' : '-'}${big(Math.abs(n))}`;
+  const houseGames = [...games].map(([label, g]) => ({ label, house: -g.net, staked: g.staked, n: g.n })).sort((a, b) => b.house - a.house);
   return section('casino', "Mike's Casino", 'fa-dice', [
     hero('snow.casino.staked', 'Χιόνι που παίχτηκε στο καζίνο', big(staked),
       net >= 0 ? `the players are up ${big(net)}. Handro is furious.` : `the house kept ${big(-net)}. Mike says thank you.`),
+    tiles('snow.casino.house', "The house's books", [
+      { label: 'House profit', value: signed(-net), sub: net > 0 ? 'the players are winning' : 'Mike keeps it' },
+      { label: 'Paid out to players', value: big(payouts), sub: staked > 0 ? `${Math.round((payouts / staked) * 1000) / 10}% of what was wagered` : null },
+      { label: 'House edge', value: staked > 0 ? `${Math.round((-net / staked) * 1000) / 10}%` : '-', sub: 'profit per snow wagered' },
+    ]),
+    list('snow.casino.housegames', 'House profit per game', houseGames.map((g) => ({ name: `${g.label} (${num(g.n)} bets)`, value: signed(g.house) }))),
     tiles('snow.casino.tiles', 'At the tables', [
       { label: 'Bets placed', value: num(bets.length) },
       { label: 'Gamblers', value: num(gamers.size) },

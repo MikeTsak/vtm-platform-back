@@ -22,7 +22,7 @@ const TOOLS = [
   { id: 'plow', name: 'Το Εκχιονιστικό του Πρίγκιπα', lore: 'Gangrel-built: mud and fur, claw marks down the doors. The Prince drives it in person, crown and all.', click: 80, share: 0.08, price: 8000000 },
   { id: 'nose', name: 'Η Μύτη του Πινπινδόριο', lore: 'Ο Γιάνκο λέει ότι καθαρίζει χιόνι πιο γρήγορα από ποτέ. Έδωσες τα παπούτσια σου γι\' αυτή.', click: 200, share: 0.11, price: 160000000 },
   { id: 'sickle', name: 'Το Δρεπάνι του Κρόνου', lore: 'Το έκλεψες από την Αίρεση. Ακόμα το ψάχνουν. Ψάχνουν πολύ, πολύ προσεκτικά.', click: 500, share: 0.14, price: 3200000000 },
-  { id: 'calypso', name: 'Το Κύπελλο της Καλυψώς', lore: 'Κράτησε τον Οδυσσέα επτά χρόνια στο νησί της. Μια γουλιά, και το χιόνι ξεχνάει να πέσει.', click: 1300, share: 0.18, price: 64000000000 },
+  { id: 'calypso', name: 'Το Κύπελλο της Καλυψούς', lore: 'Κράτησε τον Οδυσσέα επτά χρόνια στο νησί της. Μια γουλιά, και το χιόνι ξεχνάει να πέσει.', click: 1300, share: 0.18, price: 64000000000 },
 ];
 
 // Helpers (Cookie Clicker's buildings). Each one bought costs 15% more.
@@ -352,7 +352,7 @@ const ACHIEVEMENTS = [
   { id: 'helpers_all', name: 'Όλη η Αθήνα Φτυαρίζει', desc: 'Own at least one of every helper.', test: (s) => HELPERS.every((h) => s.helpers[h.id] > 0) },
   { id: 'steak', name: 'Stake, not Steak', desc: 'Get the Sheriff\'s stake.', test: (s) => s.tool >= 3 },
   { id: 'tool_top', name: 'Ο Πρίγκιπας Οδηγεί', desc: "Get the Prince's Plow.", test: (s) => s.tool >= 5 },
-  { id: 'tool_calypso', name: 'Στο Νησί της Καλυψώς', desc: 'Get the top tool.', test: (s) => s.tool >= TOOLS.length - 1 },
+  { id: 'tool_calypso', name: 'Στο Νησί της Καλυψούς', desc: 'Get the top tool.', test: (s) => s.tool >= TOOLS.length - 1 },
   { id: 'upgrades_10', name: 'Upgrade Fever', desc: 'Buy 10 helper upgrades.', test: (s) => s.upgrades.length >= 10 },
   { id: 'golden_10', name: 'Χρυσοθήρας', desc: 'Catch 10 golden snowflakes.', test: (s) => stat(s, 'golden') >= 10 },
   { id: 'golden_50', name: 'Golden Retriever', desc: 'Catch 50 golden snowflakes.', test: (s) => stat(s, 'golden') >= 50 },

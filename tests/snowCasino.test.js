@@ -42,7 +42,7 @@ describe('casino rules', () => {
     expect(c.rouletteBets([{ pick: 'red', bet: 5 }])).toBe(null);
     expect(c.rouletteBets([{ pick: '__proto__', bet: 50 }])).toBe(null);
     expect(c.rouletteBets([])).toBe(null);
-    expect(c.rouletteBets(Array(50).fill({ pick: 'red', bet: 10 }))).toBe(null);
+    expect(c.rouletteBets(Array(50 + c.INSIDE.size).fill({ pick: 'red', bet: 10 }))).toBe(null);
     expect(c.validRoulettePick('__proto__')).toBe(null);
     expect(c.validRoulettePick(37)).toBe(null);
     const wheel = c.WHEEL.reduce((t, x) => t + x, 0) / c.WHEEL.length;
@@ -56,8 +56,12 @@ describe('casino rules', () => {
     expect(c.handValue([cardOf(1), cardOf(1), cardOf(9)])).toBe(21);
     // player A+K, dealer 9+7: blackjack pays 3:2
     expect(c.bjDeal(10, seq(cardOf(1), cardOf(13), cardOf(9), cardOf(7)))).toMatchObject({ done: true, x: 2.5 });
-    // both natural: push
-    expect(c.bjDeal(10, seq(cardOf(1), cardOf(13), cardOf(1), cardOf(12)))).toMatchObject({ done: true, x: 1 });
+    // both natural: his Ace up offers insurance first, then a push
+    const both = c.bjDeal(10, seq(cardOf(1), cardOf(13), cardOf(1), cardOf(12)));
+    expect(both).toMatchObject({ done: false, hand: { phase: 'insure' } });
+    expect(c.bjAct(both.hand, 'noinsure')).toMatchObject({ done: true, x: 1 });
+    // a ten up: he peeks at once, his blackjack ends it
+    expect(c.bjDeal(10, seq(cardOf(9), cardOf(8), cardOf(13), cardOf(1)))).toMatchObject({ done: true, x: 0 });
     // 10+6 v 10+7, hit a King: bust
     const r = c.bjDeal(10, seq(cardOf(10), cardOf(6), cardOf(10), cardOf(7)));
     expect(r.done).toBe(false);
@@ -68,6 +72,74 @@ describe('casino rules', () => {
     // dealer busts
     const t = c.bjDeal(10, seq(cardOf(10), cardOf(9), cardOf(10), cardOf(6)));
     expect(c.bjAct(t.hand, 'stand', () => cardOf(13))).toMatchObject({ done: true, x: 2 });
+  });
+
+  it('roulette inside bets: every split, street, corner and line keeps 36/37', () => {
+    expect(c.INSIDE.size).toBe(108); // 60 splits, 12 streets, 22 corners, 11 lines, 2 trios, first four
+    for (const pick of c.INSIDE) {
+      let ev = 0;
+      for (let n = 0; n <= 36; n++) ev += c.playRoulette([{ pick, bet: 1 }], () => n).payout / 37;
+      expect(ev).toBeCloseTo(36 / 37, 9);
+    }
+    expect(c.validRoulettePick('2-1')).toBe('1-2');
+    expect(c.validRoulettePick('3-4')).toBe(null); // end of one row, start of the next
+    expect(c.validRoulettePick('1-5')).toBe(null);
+    expect(c.validRoulettePick('0-3-2-1')).toBe('0-1-2-3');
+    expect(c.validRoulettePick('1-2-1')).toBe(null);
+    expect(c.playRoulette([{ pick: '17-20', bet: 10 }], () => 20).payout).toBe(180);
+    expect(c.playRoulette([{ pick: '31-32-33-34-35-36', bet: 10 }], () => 33).payout).toBe(60);
+    expect(c.rouletteBets([{ pick: '2-1', bet: 10 }, { pick: '1-2', bet: 20 }])).toEqual([{ pick: '1-2', bet: 30 }]);
+  });
+
+  it('blackjack insurance: half the stake, pays 2:1 on his blackjack', () => {
+    // you 10+8, he A+K: insured, the hand loses, insurance pays 3x its 5
+    const a = c.bjDeal(10, seq(cardOf(10), cardOf(8), cardOf(1), cardOf(13)));
+    expect(a.hand.phase).toBe('insure');
+    expect(c.bjAct(a.hand, 'insure')).toMatchObject({ done: true, stake: 15, payout: 15 });
+    // he has no blackjack: the insurance is gone, the hand plays on
+    const b = c.bjDeal(10, seq(cardOf(10), cardOf(8), cardOf(1), cardOf(6)));
+    const r = c.bjAct(b.hand, 'insure');
+    expect(r.done).toBe(false);
+    expect(c.bjStake(r.hand)).toBe(15);
+    // stand on 18 v A+6 (soft 17, he stands): win the hand, lose the insurance
+    expect(c.bjAct(r.hand, 'stand')).toMatchObject({ done: true, stake: 15, payout: 20 });
+    // playing on without answering declines it
+    const d = c.bjDeal(10, seq(cardOf(10), cardOf(8), cardOf(1), cardOf(13)));
+    expect(c.bjAct(d.hand, 'stand')).toMatchObject({ done: true, stake: 10, payout: 0 });
+  });
+
+  it('blackjack split: two hands, one extra stake, aces get one card', () => {
+    // 8+8 v 10+7: split, each 8 draws a 10, both stand on 18 v 17: two wins
+    const a = c.bjDeal(10, seq(cardOf(8), cardOf(8), cardOf(10), cardOf(7)));
+    expect(c.canSplit(a.hand)).toBe(true);
+    let r = c.bjAct(a.hand, 'split', () => cardOf(10));
+    expect(r.hand.hands).toHaveLength(2);
+    expect(c.canSplit(r.hand)).toBe(false); // no resplit
+    expect(c.canDouble(r.hand)).toBe(true); // double after split
+    r = c.bjAct(r.hand, 'stand');
+    expect(r).toMatchObject({ done: false, hand: { at: 1 } });
+    const fin = c.bjAct(r.hand, 'stand');
+    expect(fin).toMatchObject({ done: true, stake: 20, payout: 40 });
+    const rows = c.bjRows(fin.hand); // one logged bet per hand, same totals as the round
+    expect(rows.map((x) => [x[1], x[2]])).toEqual([[10, 20], [10, 20]]);
+    // K+Q are both ten: they split too
+    expect(c.canSplit(c.bjDeal(10, seq(cardOf(13), cardOf(12), cardOf(9), cardOf(7))).hand)).toBe(true);
+    // aces: one card each, done at once; A+K there pays even money, not 3:2
+    const aces = c.bjDeal(10, seq(cardOf(1), cardOf(1), cardOf(10), cardOf(9)));
+    const s = c.bjAct(aces.hand, 'split', seq(cardOf(13), cardOf(5)));
+    expect(s.done).toBe(true);
+    expect(s.hand.hands.map((h) => h.x)).toEqual([2, 0]); // 21 beats 19, 16 loses
+    expect(s).toMatchObject({ stake: 20, payout: 20 });
+    // a bust hand never makes him draw when it is the only one
+    const bust = c.bjDeal(10, seq(cardOf(10), cardOf(6), cardOf(10), cardOf(2)));
+    const end = c.bjAct(bust.hand, 'hit', () => cardOf(13));
+    expect(end).toMatchObject({ done: true, payout: 0 });
+    expect(end.hand.d).toHaveLength(2);
+  });
+
+  it('blackjack hands dealt before split existed still play out', () => {
+    const t = c.bjTable({ bet: 10, p: [cardOf(10), cardOf(9)], d: [cardOf(10), cardOf(6)] });
+    expect(c.bjAct(t, 'stand', () => cardOf(13))).toMatchObject({ done: true, payout: 20 });
   });
 
   it('casino days: only real dates, sorted, once', () => {
@@ -156,6 +228,33 @@ describe('casino route', () => {
     const end = (await call('POST', '/api/snow/casino', { game: 'blackjack', action: 'stand' })).json();
     expect(end.played.hand.d.length).toBeGreaterThanOrEqual(2);
     expect(end.casino).toBeUndefined(); // closed and the hand is over: gone
+  });
+
+  it('blackjack: an old-shape hand finishes, split takes its stake, inside bets are taken', async () => {
+    await setSetting('snow_casino_days', JSON.stringify([today()]));
+    const setBj = (bj) => pool.query(`UPDATE snow_game g JOIN characters ch ON ch.id = g.character_id SET g.stats = JSON_SET(g.stats, '$.bj', JSON_EXTRACT(?, '$')) WHERE ch.user_id = ?`, [JSON.stringify(bj), ann.user.id]);
+    await setRow({ balance: 1e6, total: 1e6 });
+    await setBj({ bet: 100, p: [cardOf(10), cardOf(9)], d: [cardOf(10), cardOf(7)] });
+    const me = (await call('GET', '/api/snow/me')).json();
+    expect(me.casino.bj).toMatchObject({ pv: 19, hands: [{ pv: 19 }], phase: 'play', d: [cardOf(10)] });
+    const end = (await call('POST', '/api/snow/casino', { game: 'blackjack', action: 'stand' })).json();
+    expect(end.played).toMatchObject({ stake: 100, payout: 200 });
+    // a pair of 8s: the split costs one more stake
+    await setBj({ v: 2, bet: 100, d: [cardOf(10), cardOf(7)], hands: [{ c: [cardOf(8), cardOf(21)], bet: 100 }], at: 0, phase: 'play', ins: null });
+    const before = (await call('GET', '/api/snow/me')).json().balance;
+    const sp = (await call('POST', '/api/snow/casino', { game: 'blackjack', action: 'split' })).json();
+    expect(sp.balance).toBeCloseTo(before - 100, 0);
+    expect(sp.casino.bj.hands).toHaveLength(2);
+    expect((await call('POST', '/api/snow/casino', { game: 'blackjack', action: 'split' })).statusCode).toBe(409);
+    // finishing the split round logs one bet per hand, not one for the round
+    const rowsBefore = async () => (await pool.query(`SELECT COUNT(*) n, COALESCE(SUM(stake), 0) stake FROM snow_casino_bets b JOIN characters ch ON ch.id = b.character_id WHERE ch.user_id = ? AND b.game = 'blackjack' AND b.detail LIKE '%"split":true%'`, [ann.user.id]))[0][0];
+    await call('POST', '/api/snow/casino', { game: 'blackjack', action: 'stand' });
+    await call('POST', '/api/snow/casino', { game: 'blackjack', action: 'stand' });
+    expect(await rowsBefore()).toMatchObject({ n: 2, stake: 200 });
+    await setBj(null);
+    const r = (await call('POST', '/api/snow/casino', { game: 'roulette', bets: [{ pick: '0-1-2-3', bet: 100 }, { pick: '1-5', bet: 100 }] }));
+    expect(r.statusCode).toBe(400);
+    expect((await call('POST', '/api/snow/casino', { game: 'roulette', bets: [{ pick: '0-1-2-3', bet: 100 }] })).json().played.bets[0].pick).toBe('0-1-2-3');
   });
 
   it('admin edits the days', async () => {

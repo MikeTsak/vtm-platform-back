@@ -8,6 +8,7 @@ const { registerUser } = require('./setup/helpers');
 const { setSetting } = require('../utils/settings');
 const g = require('../services/snowGame');
 
+process.env.SNOW_CACHE_MS = '0'; // no per-process identity/board caching: tests rewrite rows between calls
 let pool, app, alice, ghost, nochar;
 const call = (who, method, url, payload) => app.inject({ method, url, payload, headers: { cookie: who.cookie } });
 const rewindMs = (u, col, secs) => pool.query(
@@ -241,7 +242,17 @@ describe('snow game routes', () => {
     const bobMe = (await call(bob, 'GET', '/api/snow/me')).json();
     expect(bobMe.balance).toBeCloseTo(g.STARTER_GIFT + 4500, 0);
     expect(bobMe.total).toBeCloseTo(g.STARTER_GIFT, 0);
+    expect(bobMe.gifts).toEqual([{ from: 'Alice', landed: 4500 }]); // shown once, with who sent it
+    expect((await call(bob, 'GET', '/api/snow/me')).json().gifts).toEqual([]);
     expect((await call(alice, 'POST', '/api/snow/gift', { to: b.id, amount: 100 })).statusCode).toBe(429);
+
+    // a secret admirer: the snow lands, the sender is never named
+    const cara = await registerUser(app);
+    await pool.query("INSERT INTO characters (user_id, name, clan, sheet) VALUES (?, 'Cara', 'Toreador', '{}')", [cara.user.id]);
+    await call(cara, 'POST', '/api/snow/golden');
+    await setRow(cara, 'g.balance = 100000');
+    expect((await call(cara, 'POST', '/api/snow/gift', { to: b.id, amount: 1000, secret: true })).statusCode).toBe(200);
+    expect((await call(bob, 'GET', '/api/snow/me')).json().gifts).toEqual([{ from: null, landed: 900 }]);
   });
 
   it('Diablerie resets the run for levels and keeps the board total', async () => {
@@ -253,6 +264,38 @@ describe('snow game routes', () => {
     expect(d.mult).toBeGreaterThan(1.06);
     expect(d.prestige_need).toBe(27e7);
     expect(d.prestige_after).toBe(27e7);
+  });
+
+  it('a Diablerie can leave the snow you hold to an heir in a will', async () => {
+    const mk = async (name) => {
+      const u = await registerUser(app);
+      await pool.query("INSERT INTO characters (user_id, name, clan, sheet) VALUES (?, ?, 'Brujah', '{}')", [u.user.id, name]);
+      await call(u, 'POST', '/api/snow/golden');
+      const [[c]] = await pool.query('SELECT id FROM characters WHERE name = ?', [name]);
+      return { u, id: c.id };
+    };
+    const dora = await mk('Dora');
+    const eve = await mk('Eve');
+    await setRow(dora.u, 'g.total = 8e7, g.balance = 100000');
+    expect((await call(dora.u, 'POST', '/api/snow/diablerie', { heir: dora.id })).statusCode).toBe(400); // not yourself
+    expect((await call(dora.u, 'POST', '/api/snow/diablerie', { heir: 999999 })).statusCode).toBe(404);
+    expect((await call(dora.u, 'GET', '/api/snow/me')).json()).toMatchObject({ prestige: 0, balance: 100000 }); // the failed will changed nothing
+    const d = (await call(dora.u, 'POST', '/api/snow/diablerie', { heir: eve.id })).json();
+    expect(d).toMatchObject({ prestige: 2, balance: 0, will: 90000 }); // ΑΑΔΕ keeps 10%, no 10% cap
+    const eveMe = (await call(eve.u, 'GET', '/api/snow/me')).json();
+    expect(eveMe.balance).toBeCloseTo(g.STARTER_GIFT + 90000, 0);
+    expect(eveMe.total).toBeCloseTo(g.STARTER_GIFT, 0); // never on the board
+    expect(eveMe.gifts).toEqual([{ from: 'Dora', landed: 90000, will: true }]);
+    // without an heir the snow is simply lost, as before
+    await setRow(dora.u, 'g.total = 1e10, g.balance = 5000');
+    expect((await call(dora.u, 'POST', '/api/snow/diablerie')).json().balance).toBe(0);
+    expect((await call(eve.u, 'GET', '/api/snow/me')).json().balance).toBeCloseTo(g.STARTER_GIFT + 90000, 0);
+    // "ΑΑΔΕ": the same loss, logged as its own event, nobody is paid
+    await setRow(dora.u, 'g.total = 1e12, g.balance = 7000');
+    expect((await call(dora.u, 'POST', '/api/snow/diablerie', { heir: 'aade' })).json().balance).toBe(0);
+    const [[ev]] = await pool.query("SELECT amount FROM snow_events WHERE kind = 'will' AND ref = 'aade'");
+    expect(Number(ev.amount)).toBe(7000);
+    expect((await call(eve.u, 'GET', '/api/snow/me')).json().balance).toBeCloseTo(g.STARTER_GIFT + 90000, 0);
   });
 
   it('Blood Bond: perks cost Diablerie levels, need their parent, and change the next run', async () => {
