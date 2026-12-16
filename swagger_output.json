@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Erebus Portal API",
-    "version": "1.0.353",
+    "version": "1.0.354",
     "description": "API documentation for the Vampire: The Masquerade RPG portal."
   },
   "servers": [
@@ -2697,7 +2697,59 @@
         }
       }
     },
-    "/api/admin/snow/casino-days": {
+    "/api/admin/snow/${path}": {
+      "get": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      },
+      "post": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "length": {
+                    "example": "any"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/snow/carols": {
       "get": {
         "description": "",
         "responses": {
@@ -2719,7 +2771,19 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "length": {
+                  "action": {
+                    "example": "any"
+                  },
+                  "host": {
+                    "example": "any"
+                  },
+                  "song": {
+                    "example": "any"
+                  },
+                  "speed": {
+                    "example": "any"
+                  },
+                  "run": {
                     "example": "any"
                   }
                 }

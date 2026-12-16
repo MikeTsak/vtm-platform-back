@@ -5,6 +5,7 @@
 // into the same exported images. Character names only; hidden characters and
 // admin practice saves (negative character_id, no characters row) never show.
 const game = require('./snowGame');
+const carols = require('./snowCarols');
 const { award: baseAward, hero, tiles, bars, columns, list, section, num, athens } = require('./adminStats');
 
 // Clicks and play time only exist from this deploy on (stats.clicks / play_s).
@@ -24,7 +25,8 @@ function hours(secs) {
 }
 const DAY = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Europe/Athens' });
 
-async function buildSnowStats(pool, now = new Date()) {
+// opts.doors: the Κάλαντα doors as routes/snow.js carolHosts() lists them (visible hosts only).
+async function buildSnowStats(pool, now = new Date(), opts = {}) {
   const season = game.seasonKey(now);
   const ends = game.seasonEnd(season);
   const [rows] = await pool.query(
@@ -140,6 +142,8 @@ async function buildSnowStats(pool, now = new Date()) {
 
   // Mike's Casino (migration 0098): every bet, every poker seat, every hand
   const casino = await casinoCards(pool, season, byId, award);
+  // Κάλαντα (migration 0101): every song started, at every door
+  const kalanda = await carolCards(pool, season, byId, award, opts.doors || [], WHEN);
 
   const sections = [
     section('season', `Χειμώνας ${season}`, 'fa-moon', [
@@ -206,6 +210,7 @@ async function buildSnowStats(pool, now = new Date()) {
       list('snow.badges', 'Rarest badges anyone has', badgeRows),
     ]),
     casino,
+    kalanda,
   ].filter((sec) => sec?.cards.length);
 
   return { season, season_ends: ends.toISOString(), period_label: `Season ${season} · ${DAY.format(new Date())}`, players: players.length, sections };
@@ -216,25 +221,33 @@ const gameName = (g) => (g.startsWith('slots') ? 'Slots' : GAME_NAME[g] || g);
 
 async function casinoCards(pool, season, byId, award) {
   const [bets] = await pool.query(
-    `SELECT character_id, game, stake, payout, net FROM snow_casino_bets WHERE season = ?`, [season]);
+    `SELECT character_id, game, stake, payout, net FROM snow_casino_bets WHERE season = ? AND (character_id > 0 OR character_id = ${game.THYMIOS.id})`, [season]);
   const [seats] = await pool.query(
     `SELECT character_id, hands, TIMESTAMPDIFF(SECOND, sat_at, COALESCE(left_at, UTC_TIMESTAMP(3))) AS secs
-       FROM snow_poker_sessions WHERE season = ?`, [season]);
+       FROM snow_poker_sessions WHERE season = ? AND (character_id > 0 OR character_id = ${game.THYMIOS.id})`, [season]);
   const [hands] = await pool.query(
     `SELECT pot, winners, TIMESTAMPDIFF(SECOND, started_at, ended_at) AS secs FROM snow_poker_hands WHERE season = ?`, [season]);
   if (!bets.length && !seats.length) return null;
 
-  // per visible character; the house totals count everyone (admin practice saves too)
+  // per visible character; the house totals count every real character but NOT the
+  // admin practice account (negative id): the ST testing with a huge balance skewed the books (user 12-15)
   const per = new Map();
   const me = (id) => { const p = byId.get(id); if (!p) return null; if (!per.has(id)) per.set(id, { c: p.c, staked: 0, net: 0, bets: 0, best: 0, worst: 0, poker_s: 0, longest: 0, pots: 0, potsWon: 0 }); return per.get(id); };
   const games = new Map();
-  let staked = 0, net = 0, payouts = 0;
+  // The house's books: poker is players against players (no house, no rake, and a seat is only
+  // logged when it stands up), so it stays out of staked / paid out / edge and the per-game list.
+  let staked = 0, net = 0, payouts = 0, topWin = null;
+  const houseStake = new Map(); // character -> snow wagered against the house, for the concentration line
   for (const b of bets) {
     const stake = Number(b.stake) || 0, n = Number(b.net) || 0;
-    staked += stake; net += n; payouts += Number(b.payout) || 0;
-    const g = gameName(b.game);
-    const gm = games.get(g) || { staked: 0, n: 0, net: 0 };
-    gm.staked += stake; gm.n++; gm.net += n; games.set(g, gm);
+    if (b.game !== 'poker') {
+      staked += stake; net += n; payouts += Number(b.payout) || 0;
+      const g = gameName(b.game);
+      const gm = games.get(g) || { staked: 0, n: 0, net: 0 };
+      gm.staked += stake; gm.n++; gm.net += n; games.set(g, gm);
+      houseStake.set(b.character_id, (houseStake.get(b.character_id) || 0) + stake);
+      if (n > (topWin?.n || 0)) topWin = { n, game: g, id: b.character_id };
+    }
     const p = me(b.character_id);
     if (!p) continue;
     p.staked += stake; p.net += n; p.bets++;
@@ -259,6 +272,7 @@ async function casinoCards(pool, season, byId, award) {
   const all = [...per.values()];
   const rank = (k, sign = 1) => all.filter((p) => sign * p[k] > 0).sort((a, b) => sign * (b[k] - a[k])).map((p) => ({ c: p.c, n: p[k] }));
   const gamers = new Set(bets.map((b) => b.character_id));
+  const topTwo = staked > 0 ? Math.round(([...houseStake.values()].sort((a, b) => b - a).slice(0, 2).reduce((a, v) => a + v, 0) / staked) * 100) : 0;
   const signed = (n) => `${n >= 0 ? '+' : '-'}${big(Math.abs(n))}`;
   const houseGames = [...games].map(([label, g]) => ({ label, house: -g.net, staked: g.staked, n: g.n })).sort((a, b) => b.house - a.house);
   return section('casino', "Mike's Casino", 'fa-dice', [
@@ -268,6 +282,8 @@ async function casinoCards(pool, season, byId, award) {
       { label: 'House profit', value: signed(-net), sub: net > 0 ? 'the players are winning' : 'Mike keeps it' },
       { label: 'Paid out to players', value: big(payouts), sub: staked > 0 ? `${Math.round((payouts / staked) * 1000) / 10}% of what was wagered` : null },
       { label: 'House edge', value: staked > 0 ? `${Math.round((-net / staked) * 1000) / 10}%` : '-', sub: 'profit per snow wagered' },
+      ...(topWin ? [{ label: 'Biggest single win', value: `+${big(topWin.n)}`, sub: `${byId.get(topWin.id)?.c.name || 'Kindred'} at ${topWin.game}${net > 0 ? `: ${Math.round((topWin.n / net) * 100)}% of the players' total gain` : ''}` }] : []),
+      ...(topTwo ? [{ label: 'Wagered by the top 2', value: `${topTwo}%`, sub: 'a few huge bets can outrun the edge' }] : []),
     ]),
     list('snow.casino.housegames', 'House profit per game', houseGames.map((g) => ({ name: `${g.label} (${num(g.n)} bets)`, value: signed(g.house) }))),
     tiles('snow.casino.tiles', 'At the tables', [
@@ -291,6 +307,123 @@ async function casinoCards(pool, season, byId, award) {
     bars('snow.casino.wagered', 'Who wagered the most', rank('staked').slice(0, 15).map((e) => ({ label: e.c.name, user: e.c.user, value: e.n })), 'snow'),
     list('snow.casino.net', 'Up and down', all.filter((p) => p.net).sort((a, b) => b.net - a.net).slice(0, 15)
       .map((p) => ({ name: p.c.name, user: p.c.user, value: `${p.net >= 0 ? '+' : '-'}${big(Math.abs(p.net))}` }))),
+  ]);
+}
+
+// Κάλαντα: one row per song started (snow_carol_runs). Singers are visible characters
+// only (byId); doors only the visible ones today (carolHosts), so a hidden NPC never shows.
+async function carolCards(pool, season, byId, award, doors, WHEN) {
+  const [runs] = await pool.query(
+    `SELECT character_id, host, song, speed, grade, hits, tiles, encore, score, perfect, reward, first_treat, again, orn_new, expired,
+            DATE_FORMAT(started_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS s, DATE_FORMAT(ended_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS e
+       FROM snow_carol_runs WHERE season = ? ORDER BY started_at, id`, [season]);
+  const mine = runs.filter((r) => byId.has(r.character_id));
+  if (!mine.length) return null;
+  const doorName = new Map(doors.map((d) => [d.key, d.name]));
+  const songName = (id) => (String(id).startsWith('h:') ? `Κάλαντα για ${doorName.get(String(id).slice(2)) || '...'}` : carols.SONG_BY_ID.get(id)?.title || id);
+  const speedName = (i) => carols.SPEEDS[i]?.name || String(i);
+  const STANDARD = carols.SONGS.length;
+  const GOOD = new Set(['S', 'A', 'B']);
+
+  const per = new Map();
+  const me = (id) => {
+    if (!per.has(id)) {
+      per.set(id, { c: byId.get(id).c, sung: 0, left: 0, best: 0, bestRun: null, doors: new Set(), songs: new Set(), perfect: 0, encoreMax: 0,
+        encore: 0, treats: 0, again: 0, frenzy: 0, topSpeed: -1, secs: 0, nights: new Set() });
+    }
+    return per.get(id);
+  };
+  const hosts = new Map(); // door key -> { visits, singers, snow }
+  const songs = new Map(), grades = new Map(), speeds = new Map(), perNight = new Map();
+  const grid = Array.from({ length: 7 }, () => Array(24).fill(0));
+  let sung = 0, left = 0, treats = 0, encoreNotes = 0, perfects = 0, secs = 0, firstSong = null, firstS = null, firstPerfect = null;
+  for (const r of mine) {
+    const p = me(r.character_id);
+    const at = Date.parse(r.s);
+    const t = athens(at);
+    if (!r.grade) { p.left++; left++; continue; } // started, never finished
+    const dur = r.e ? Math.max(0, (Date.parse(r.e) - at) / 1000) : 0;
+    sung++; p.sung++;
+    p.nights.add(t.day);
+    p.doors.add(r.host);
+    if (!String(r.song).startsWith('h:') && r.grade !== 'F') p.songs.add(r.song);
+    p.perfect += r.perfect ? 1 : 0; perfects += r.perfect ? 1 : 0;
+    p.encore += Number(r.encore) || 0; encoreNotes += Number(r.encore) || 0;
+    p.encoreMax = Math.max(p.encoreMax, Number(r.encore) || 0);
+    p.treats += Number(r.reward) || 0; treats += Number(r.reward) || 0;
+    p.again += r.again ? 1 : 0;
+    if (GOOD.has(r.grade)) { p.topSpeed = Math.max(p.topSpeed, Number(r.speed)); if (Number(r.speed) === carols.SPEEDS.length - 1) p.frenzy++; }
+    if (!r.expired) { p.secs += dur; secs += dur; }
+    if (Number(r.score) > p.best) { p.best = Number(r.score); p.bestRun = { song: r.song, speed: Number(r.speed), at }; }
+    if (!firstSong) firstSong = { p, at };
+    if (!firstS && r.grade === 'S') firstS = { p, at };
+    if (!firstPerfect && r.perfect) firstPerfect = { p, at };
+    if (doorName.has(r.host)) {
+      const h = hosts.get(r.host) || { visits: 0, singers: new Set(), snow: 0 };
+      h.visits++; h.singers.add(r.character_id); h.snow += Number(r.reward) || 0;
+      hosts.set(r.host, h);
+    }
+    const sk = String(r.song).startsWith('h:') ? 'own' : r.song;
+    songs.set(sk, (songs.get(sk) || 0) + 1);
+    grades.set(r.grade, (grades.get(r.grade) || 0) + 1);
+    speeds.set(Number(r.speed), (speeds.get(Number(r.speed)) || 0) + 1);
+    perNight.set(t.day, (perNight.get(t.day) || 0) + 1);
+    grid[t.dow][t.hour] += 1;
+  }
+
+  const all = [...per.values()];
+  const rank = (f) => all.map((p) => ({ c: p.c, n: f(p), p })).filter((e) => e.n > 0).sort((a, b) => b.n - a.n);
+  const firstCard = (id, title, icon, f, what) => (f ? { id, kind: 'award', title, icon, name: f.p.c.name, user: f.p.c.user, value: `${what}, ${WHEN.format(f.at)}` } : null);
+  const scores = mine.filter((r) => r.grade && Number(r.score) > 0).sort((a, b) => b.score - a.score || Date.parse(a.s) - Date.parse(b.s)).slice(0, 10);
+  const SHORT = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+  const days = [...perNight.keys()].sort();
+  const hostRows = [...hosts].sort((a, b) => b[1].visits - a[1].visits).slice(0, 15);
+  const recent = mine.slice(-25).reverse();
+  return section('carols', 'Κάλαντα', 'fa-bell', [
+    hero('snow.carols.sung', 'Κάλαντα που ειπώθηκαν', num(sung), `by ${num(all.filter((p) => p.sung).length)} carollers at ${num(hosts.size)} doors`),
+    tiles('snow.carols.tiles', 'Door to door', [
+      { label: 'Songs sung', value: num(sung), sub: left ? `${num(left)} more started and left` : null },
+      { label: 'Carollers', value: num(all.filter((p) => p.sung).length) },
+      { label: 'Doors sung at', value: num(hosts.size), sub: `of ${num(doors.length)} doors` },
+      { label: 'Snow given as treats', value: big(treats) },
+      { label: 'Time singing', value: hours(secs) },
+      { label: 'Perfect songs', value: num(perfects), sub: 'not one note missed' },
+      { label: 'Encore notes', value: num(encoreNotes), sub: '"Ξανά!"' },
+    ]),
+    award('snow.carols.a.best', 'Υψηλότερο σκορ', 'fa-crown', rank((p) => p.best),
+      (n, e) => `${num(n)} points, ${songName(e.p.bestRun.song)} at ${speedName(e.p.bestRun.speed)}`),
+    award('snow.carols.a.most', 'Δεν σταματάει να τραγουδάει', 'fa-bell', rank((p) => p.sung), (n) => `${num(n)} songs`),
+    award('snow.carols.a.doors', 'Χτύπησε όλη τη γειτονιά', 'fa-map', rank((p) => p.doors.size), (n) => `${num(n)} different doors`),
+    award('snow.carols.a.songs', 'Όλο το ρεπερτόριο', 'fa-star', rank((p) => p.songs.size), (n) => `${n} of ${STANDARD} carols sung`),
+    award('snow.carols.a.frenzy', 'Φρενίτιδα', 'fa-burst', rank((p) => p.frenzy), (n) => `${num(n)} songs at the fastest speed, B or better`),
+    award('snow.carols.a.perfect', 'Ούτε μία φάλτσα', 'fa-wand-magic-sparkles', rank((p) => p.perfect), (n) => `${num(n)} perfect songs`),
+    award('snow.carols.a.encore', 'Ξανά! Ξανά!', 'fa-bullhorn', rank((p) => p.encoreMax), (n) => `${num(n)} encore notes in one song`),
+    award('snow.carols.a.again', 'Ξαναχτυπάει την ίδια πόρτα', 'fa-rotate', rank((p) => p.again), (n) => `${num(n)} songs at a door that already paid tonight`),
+    award('snow.carols.a.treats', 'Τα πιο πολλά κεράσματα', 'fa-handshake', rank((p) => p.treats), (n) => `${big(n)} snow in treats`),
+    award('snow.carols.a.time', 'Ώρες στα σκαλιά', 'fa-clock', rank((p) => p.secs), (n) => hours(n)),
+    award('snow.carols.a.nights', 'Κάθε βράδυ στον δρόμο', 'fa-moon', rank((p) => p.nights.size), (n) => `${num(n)} carol nights`),
+    firstCard('snow.carols.f.first', 'Τα πρώτα κάλαντα', 'fa-rocket', firstSong, 'sang first'),
+    firstCard('snow.carols.f.s', 'Το πρώτο S', 'fa-star', firstS, 'first S grade'),
+    firstCard('snow.carols.f.perfect', 'Το πρώτο τέλειο', 'fa-wand-magic-sparkles', firstPerfect, 'first perfect song'),
+    list('snow.carols.scores', 'High scores', scores.map((r) => {
+      const p = byId.get(r.character_id).c;
+      return { name: p.name, user: p.user, value: `${num(r.score)} · ${r.grade} · ${songName(r.song)} · ${speedName(Number(r.speed))} · ${WHEN.format(Date.parse(r.s))}` };
+    })),
+    list('snow.carols.complete', `Sang all ${STANDARD} carols`, all.filter((p) => p.songs.size >= STANDARD).map((p) => ({ name: p.c.name, user: p.c.user, value: `${p.sung} songs` }))),
+    list('snow.carols.hosts', 'Most visited doors', hostRows.map(([k, h]) => ({ name: doorName.get(k), value: `${num(h.visits)} songs by ${num(h.singers.size)} · ${big(h.snow)} snow` }))),
+    list('snow.carols.recent', 'Latest songs', recent.map((r) => {
+      const p = byId.get(r.character_id).c;
+      const door = doorName.get(r.host) || 'a door';
+      return { name: p.name, user: p.user, value: r.grade
+        ? `${door} · ${songName(r.song)} · ${speedName(Number(r.speed))} · ${r.grade} ${num(r.score)}${r.reward > 0 ? ` · +${big(r.reward)}` : ''} · ${WHEN.format(Date.parse(r.s))}`
+        : `${door} · left mid-song · ${WHEN.format(Date.parse(r.s))}` };
+    })),
+    bars('snow.carols.songs', 'Which carols', [...songs].sort((a, b) => b[1] - a[1]).map(([k, n]) => ({ label: k === 'own' ? "Haven owners' own songs" : songName(k), value: n })), 'songs'),
+    bars('snow.carols.grades', 'Grades', ['S', 'A', 'B', 'C', 'F'].filter((g) => grades.get(g)).map((g) => ({ label: g, value: grades.get(g) })), 'songs'),
+    bars('snow.carols.speeds', 'Speeds', [...speeds].sort((a, b) => a[0] - b[0]).map(([i, n]) => ({ label: speedName(i), value: n })), 'songs'),
+    bars('snow.carols.who', 'Songs per caroller', rank((p) => p.sung).slice(0, 15).map((e) => ({ label: e.c.name, user: e.c.user, value: e.n })), 'songs'),
+    columns('snow.carols.nights', 'Songs per night', days.map((d) => ({ label: SHORT.format(new Date(`${d}T12:00:00Z`)), value: perNight.get(d) }))),
+    { id: 'snow.carols.heatmap', kind: 'heatmap', title: 'When Athens goes carolling (songs)', unit: 'songs', rows: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'], grid },
   ]);
 }
 

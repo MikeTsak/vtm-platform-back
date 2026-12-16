@@ -282,6 +282,28 @@ describe('snow game routes', () => {
     expect((await call(bob, 'GET', '/api/snow/me')).json().gifts).toEqual([{ from: null, landed: 900 }]);
   });
 
+  it('Θύμιος (the ST Kikos admin) sends and receives gifts; other admins do neither', async () => {
+    const kikos = await registerUser(app);
+    await pool.query("UPDATE users SET display_name = ?, role = 'admin' WHERE id = ?", [g.THYMIOS.st, kikos.user.id]);
+    require('../utils/tokenVersion').clearTokenVersionCache(); // the role is read live, through a short cache
+    await call(kikos, 'POST', '/api/snow/golden');
+    const dan = await registerUser(app);
+    await pool.query("INSERT INTO characters (user_id, name, clan, sheet) VALUES (?, 'Dan', 'Ventrue', '{}')", [dan.user.id]);
+    await call(dan, 'POST', '/api/snow/golden');
+    await setRow(dan, 'g.balance = 100000');
+    expect((await call(dan, 'GET', '/api/snow/players')).json().players.map((p) => Number(p.id))).toContain(g.THYMIOS.id);
+    expect((await call(dan, 'POST', '/api/snow/gift', { to: g.THYMIOS.id, amount: 5000 })).statusCode).toBe(200);
+    expect((await call(kikos, 'GET', '/api/snow/me')).json().gifts).toEqual([{ from: 'Dan', landed: 4500 }]);
+    await pool.query('UPDATE snow_game SET balance = 100000 WHERE character_id = ?', [g.THYMIOS.id]);
+    const [[d]] = await pool.query("SELECT id FROM characters WHERE name = 'Dan'");
+    expect((await call(kikos, 'POST', '/api/snow/gift', { to: d.id, amount: 5000 })).statusCode).toBe(200);
+    expect((await call(dan, 'GET', '/api/snow/me')).json().gifts).toEqual([{ from: g.THYMIOS.name, landed: 4500 }]);
+    expect((await call(dan, 'POST', '/api/snow/gift', { to: -12345, amount: 5000 })).statusCode).toBe(400); // any other negative id: an admin's practice row
+    await pool.query('DELETE FROM snow_gifts WHERE from_char IN (?, ?) OR to_char IN (?, ?)', [d.id, g.THYMIOS.id, d.id, g.THYMIOS.id]);
+    await pool.query('DELETE FROM snow_game WHERE character_id IN (?, ?)', [d.id, g.THYMIOS.id]);
+    await pool.query('DELETE FROM characters WHERE id = ?', [d.id]); // the tests after this count the clans and the board
+  });
+
   it('Diablerie resets the run for levels and keeps the board total', async () => {
     expect((await call(alice, 'POST', '/api/snow/diablerie')).statusCode).toBe(409);
     await setRow(alice, 'g.total = 8e7'); // cube root: 8e7 / 1e7 = 8 -> level 2

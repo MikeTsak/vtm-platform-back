@@ -25,6 +25,8 @@ const casino = require('../services/snowCasino');
 const poker = require('../services/snowPoker');
 const bjm = require('../services/snowBlackjack');
 const roulette = require('../services/snowRoulette');
+const carols = require('../services/snowCarols');
+const crypto = require('crypto');
 
 // SNOW_CACHE_MS (read per call) overrides the short per-process caches below; tests set 0.
 const cacheMs = (dflt) => (process.env.SNOW_CACHE_MS === undefined ? dflt : Number(process.env.SNOW_CACHE_MS));
@@ -37,7 +39,7 @@ module.exports = async function (fastify, opts) {
   fastify.get('/api/admin/snow/stats', { preHandler: [authRequired, requireAdmin] }, async () => ({
     enabled: (await getSetting('snow_enabled', 'false')) === 'true',
     season_open: game.seasonOpen(),
-    ...(await buildSnowStats(pool)),
+    ...(await buildSnowStats(pool, new Date(), { doors: await carolHosts() })), // the Κάλαντα doors: hidden hosts never show
   }));
 
   const gate = async (req, reply) => {
@@ -101,7 +103,7 @@ module.exports = async function (fastify, opts) {
     }
     const [moved] = await pool.query('UPDATE IGNORE snow_game SET character_id = ? WHERE season = ? AND character_id = ?', [charId, season, old.character_id]);
     if (!moved.affectedRows) return;
-    for (const t of ['snow_events', 'snow_activity']) {
+    for (const t of ['snow_events', 'snow_activity', 'snow_carol_runs']) {
       await pool.query(`UPDATE IGNORE ${t} SET character_id = ? WHERE season = ? AND character_id = ?`, [charId, season, old.character_id]);
     }
   }
@@ -176,6 +178,7 @@ module.exports = async function (fastify, opts) {
       const events = [];
       s.log = (kind, ref = null, amount = null) => events.push([kind, ref == null ? null : String(ref).slice(0, 32), amount]);
       s.bets = []; // casino bets in full, for snow_casino_bets
+      s.carols = []; // Κάλαντα songs in full, for snow_carol_runs (carolRow)
       s.casino_net = 0; // what the casino moved total by: kept out of snow_activity (city goal, stats)
       const before = { total: s.total, clicks: game.stat(s, 'clicks'), play: game.stat(s, 'play_s') };
       // Helpers only work once the game is unlocked.
@@ -212,6 +215,13 @@ module.exports = async function (fastify, opts) {
       if (s.bets.length) {
         await conn.query('INSERT INTO snow_casino_bets (season, character_id, game, stake, payout, net, detail, at_utc) VALUES ?',
           [s.bets.map(([g, stake, payout, detail]) => [ids.season, ids.charId, g, stake, payout, payout - stake, JSON.stringify(detail ?? null), utc(now)])]);
+      }
+      if (s.carols.length) {
+        await conn.query(
+          `INSERT INTO snow_carol_runs (season, character_id, host, host_name, song, speed, grade, hits, tiles, encore, score, perfect,
+                                        reward, first_treat, again, orn_new, expired, started_at, ended_at) VALUES ?`,
+          [s.carols.map((c) => [ids.season, ids.charId, c.host, c.host_name, c.song, c.speed, c.grade, c.hits, c.tiles, c.encore, c.score,
+            c.perfect, c.reward, c.first_treat, c.again, c.orn_new, c.expired, utc(c.started_at), c.ended_at == null ? null : utc(c.ended_at)])]);
       }
       const d = {
         clicks: Math.round(game.stat(s, 'clicks') - before.clicks),
@@ -316,6 +326,8 @@ module.exports = async function (fastify, opts) {
       practice: !!ids.practice, // admin without a character
       no_gossip: !!s.stats.no_gossip, // kept out of the news bar's made-up gossip
       casino: await casinoView(s, now),
+      // Κάλαντα: only on a carol day, like the casino (nothing at all on other days)
+      carols: (await carolDays()).includes(game.athens(now).date) ? { open: true } : undefined,
     };
   }
 
@@ -329,7 +341,18 @@ module.exports = async function (fastify, opts) {
 
   fastify.get('/api/snow/me', pre, async (req, reply) => {
     await pokerSweep(req.snow.season).catch((e) => req.log.warn({ err: e }, 'poker sweep failed'));
-    const res = await withRow(req.snow, () => {});
+    // Who sang carols at my haven (a treat paid there) since I last looked: names only, active players.
+    const res = await withRow(req.snow, async (s, now, conn) => {
+      if (req.snow.charId <= 0) return {};
+      const since = Number(s.stats.carol_seen_ms) || now - 864e5;
+      const [rows] = await conn.query(
+        `SELECT DISTINCT c.name FROM snow_events e JOIN ${game.CHARS_SQL} c ON c.id = e.character_id
+          WHERE e.season = ? AND e.kind = 'carol' AND e.ref = ? AND e.at_utc > ? AND ${game.activeSql()}`,
+        [req.snow.season, `c:${req.snow.charId}`, utc(since)]
+      );
+      s.stats.carol_seen_ms = now;
+      return { carolers: rows.map((r) => r.name) };
+    });
     const away = res.made.secs >= AWAY_REPORT_SECS && res.made.amount >= 1
       ? { secs: Math.round(res.made.secs), amount: res.made.amount } : null;
     // Gifts not yet shown: who sent them (null for a secret admirer, never leaked), then marked seen.
@@ -341,7 +364,7 @@ module.exports = async function (fastify, opts) {
     );
     if (inbox.length) await pool.query('UPDATE snow_gifts SET seen = 1 WHERE id IN (?)', [inbox.map((r) => r.id)]);
     const gifts = inbox.map((r) => ({ from: r.from_name, landed: Number(r.landed), ...(r.will ? { will: true } : {}) }));
-    return send(reply, req.snow, res, { away, gifts });
+    return send(reply, req.snow, res, { away, gifts, carolers: res.out?.carolers || [] });
   });
 
   // A batch of clicks on the snowball. Clicks feed the Hunger; too many wake the Beast.
@@ -492,7 +515,7 @@ module.exports = async function (fastify, opts) {
     const heir = toAade || req.body?.heir == null || req.body.heir === '' ? null : Number(req.body.heir);
     if (heir !== null) {
       if (req.snow.practice || req.snow.admin) return reply.code(403).send({ error: 'Storyteller snow stays with the Storytellers.' });
-      if (!Number.isInteger(heir) || heir <= 0 || heir === req.snow.charId) return reply.code(400).send({ error: 'Pick someone else.' });
+      if (!Number.isInteger(heir) || (heir <= 0 && heir !== game.THYMIOS.id) || heir === req.snow.charId) return reply.code(400).send({ error: 'Pick someone else.' });
     }
     const res = await withRow(req.snow, async (s, now, conn) => {
       if (!s.unlocked) return LOCKED;
@@ -999,15 +1022,187 @@ module.exports = async function (fastify, opts) {
   tableRoutes('/api/snow/poker', poker, 'poker');
   tableRoutes('/api/snow/bj', bjm, 'table');
 
-  // Admin > Snow and the admin Calendar both edit this one list.
-  fastify.get('/api/admin/snow/casino-days', adminOnly, async () => ({ days: await casinoDays() }));
-  fastify.post('/api/admin/snow/casino-days', adminOnly, async (req, reply) => {
-    const days = req.body?.days;
-    if (!Array.isArray(days) || days.length > 400) return reply.code(400).send({ error: 'Send a list of dates.' });
-    const clean = casino.parseDays(JSON.stringify(days));
-    if (clean.length !== new Set(days).size) return reply.code(400).send({ error: 'Dates must look like 2026-12-15.' });
-    await setSetting('snow_casino_days', JSON.stringify(clean));
-    return { days: clean };
+  // Admin > Snow and the admin Calendar both edit these lists (Athens dates):
+  // Mike's Casino days and Κάλαντα days.
+  const dayRoutes = (path, key) => {
+    fastify.get(`/api/admin/snow/${path}`, adminOnly, async () => ({ days: casino.parseDays(await getSetting(key, '[]')) }));
+    fastify.post(`/api/admin/snow/${path}`, adminOnly, async (req, reply) => {
+      const days = req.body?.days;
+      if (!Array.isArray(days) || days.length > 400) return reply.code(400).send({ error: 'Send a list of dates.' });
+      const clean = casino.parseDays(JSON.stringify(days));
+      if (clean.length !== new Set(days).size) return reply.code(400).send({ error: 'Dates must look like 2026-12-15.' });
+      await setSetting(key, JSON.stringify(clean));
+      return { days: clean };
+    });
+  };
+  dayRoutes('casino-days', 'snow_casino_days');
+  dayRoutes('carol-days', 'snow_carol_days');
+
+  // ── Κάλαντα (services/snowCarols.js) ──
+  const carolDays = async () => casino.parseDays(await getSetting('snow_carol_days', '[]'));
+  // The doors: EVERY active player character and every public NPC (user 12-16:
+  // "go to all of them"), each placed where they live: the divisions they own
+  // first (owners have a haven and its own song), then where they are a guest or
+  // a resident; no place = just "Αθήνα". Abatons are nobody's haven. `res`
+  // (Resources dots) stays on the server: only the treat's size hints at it.
+  const NPC_OK = (n) => `COALESCE(${n}.is_hidden, 0) = 0 AND COALESCE(${n}.is_deceased, 0) = 0 AND COALESCE(${n}.is_left, 0) = 0
+    AND COALESCE(${n}.is_missing, 0) = 0 AND COALESCE(${n}.is_exiled, 0) = 0 AND COALESCE(${n}.is_called, 0) = 0 AND COALESCE(${n}.is_disabled, 0) = 0`;
+  let carolHostCache = { at: 0, p: null };
+  function carolHosts() {
+    if (carolHostCache.p && Date.now() - carolHostCache.at < cacheMs(30000)) return carolHostCache.p;
+    const p = Promise.all([
+      pool.query(`SELECT c.id, c.name, c.clan, c.user_id, c.sheet FROM characters c WHERE ${game.activeSql('c')} AND TRIM(c.name) <> '' ORDER BY c.name`),
+      pool.query(`SELECT n.id, n.name, n.clan, n.sheet FROM npcs n WHERE ${NPC_OK('n')} AND TRIM(n.name) <> '' ORDER BY n.name`),
+      pool.query(
+        `SELECT division, owner_character_id AS cid, owner_npc_id AS nid, 0 AS how FROM domain_claims WHERE COALESCE(is_abaton, 0) = 0
+         UNION ALL SELECT division, character_id, npc_id, 1 FROM domain_guests
+         UNION ALL SELECT division, character_id, npc_id, 2 FROM domain_residents`
+      ),
+    ]).then(([[chars], [npcs], [places]]) => {
+      const where = new Map();
+      for (const r of places) {
+        const key = r.cid ? `c:${r.cid}` : r.nid ? `n:${r.nid}` : null;
+        if (!key) continue;
+        if (!where.has(key)) where.set(key, []);
+        where.get(key).push({ division: Number(r.division), how: Number(r.how) });
+      }
+      const door = (key, base) => {
+        const at = (where.get(key) || []).sort((x, y) => x.how - y.how || x.division - y.division);
+        return { ...base, key, divisions: [...new Set(at.map((x) => x.division))], owner: at.some((x) => x.how === 0) };
+      };
+      return [
+        ...chars.map((c) => door(`c:${c.id}`, { char_id: c.id, name: c.name, clan: c.clan || null, avatar: `users/${c.user_id}`, npc: false, res: carols.resourcesOf(c.sheet) })),
+        ...npcs.map((n) => door(`n:${n.id}`, { char_id: null, name: n.name, clan: n.clan || null, avatar: `npcs/${n.id}`, npc: true, res: carols.resourcesOf(n.sheet, true) })),
+      ];
+    });
+    carolHostCache = { at: Date.now(), p };
+    p.catch(() => { carolHostCache = { at: 0, p: null }; });
+    return p;
+  }
+  // One snow_carol_runs row (written by withRow): a finished song, or with no `done` one that was started and left.
+  const carolRow = (run, hostName, done = {}) => ({
+    host: String(run.host).slice(0, 32), host_name: hostName ? String(hostName).slice(0, 191) : null, song: String(run.song).slice(0, 40),
+    speed: Number(run.speed) || 0, grade: null, hits: 0, tiles: 0, encore: 0, score: 0, perfect: 0, reward: 0,
+    first_treat: 0, again: 0, orn_new: 0, expired: 0, started_at: run.at, ended_at: null, ...done,
+  });
+  // A haven owner's own song (services/snowCarols.js hostSong), titled without an article before the name.
+  const ownSong = (h) => (h.owner ? { id: `h:${h.key}`, title: `Κάλαντα για ${h.name}` } : null);
+  const carolNight = (s, night) => {
+    if (s.stats.carol_night === night) return;
+    Object.assign(s.stats, { carol_night: night, carol_paid_s: 0, carol_hosts: [], carol_best: 0 });
+  };
+
+  // The street for tonight: doors, songs, speeds, what's been paid, tonight's best scores.
+  // 404 on any other day, so nobody finds it early.
+  fastify.get('/api/snow/carols', pre, async (req, reply) => {
+    const now = Date.now();
+    const a = game.athens(now);
+    if (!(await carolDays()).includes(a.date)) return reply.code(404).send({ error: 'Not found.' });
+    const [hosts, [[row]], [board]] = await Promise.all([
+      carolHosts(),
+      pool.query('SELECT stats, tool FROM snow_game WHERE season = ? AND character_id = ?', [req.snow.season, req.snow.charId]),
+      pool.query(
+        `SELECT e.character_id, c.name, MAX(e.amount) AS best FROM snow_events e JOIN ${game.CHARS_SQL} c ON c.id = e.character_id
+          WHERE e.season = ? AND e.kind = 'carol_score' AND e.at_utc >= ? AND ${game.activeSql()}
+          GROUP BY e.character_id, c.name ORDER BY best DESC, e.character_id LIMIT 15`,
+        [req.snow.season, utc(a.dayStart)]
+      ),
+    ]);
+    const st = game.parseStats(row?.stats);
+    const tonight = st.carol_night === a.date;
+    const paid = new Set(tonight ? st.carol_hosts || [] : []);
+    const orn = new Set(Array.isArray(st.carol_orn) ? st.carol_orn : []);
+    const stage = carols.stageFor(row?.tool);
+    const doors = hosts.filter((h) => h.char_id !== req.snow.charId);
+    return {
+      night: a.date,
+      lanes: carols.LANES,
+      stage,
+      speeds: carols.SPEEDS.map((x) => ({ id: x.id, name: x.name, open: x.id <= stage })),
+      songs: carols.SONGS.map((x) => ({ id: x.id, title: x.title })),
+      hosts: doors.map(({ res, char_id: _c, ...h }) => {
+        const own = ownSong(h);
+        return { ...h, own, song: own ? own.id : carols.songFor(h.key, a.date), paid: paid.has(h.key), orn: orn.has(h.key) };
+      }),
+      orn_count: doors.filter((h) => orn.has(h.key)).length,
+      paid_s: tonight ? Number(st.carol_paid_s) || 0 : 0,
+      cap_s: carols.NIGHT_CAP_SECS,
+      best: tonight ? Number(st.carol_best) || 0 : 0,
+      board: board.map((b, i) => ({ rank: i + 1, name: b.name, best: Number(b.best), me: b.character_id === req.snow.charId })),
+    };
+  });
+
+  // { action: 'start', host, song, speed } -> the chart; { action: 'finish', run, hits, encore } -> the door opens.
+  // A run lives in stats.carol_run (inside withRow only: a separate UPDATE would lose to the next click flush).
+  fastify.post('/api/snow/carols', pre, async (req, reply) => {
+    const b = req.body || {};
+    if (b.action !== 'start' && b.action !== 'finish') return reply.code(400).send({ error: 'Unknown action.' });
+    const [days, hosts] = await Promise.all([carolDays(), carolHosts()]); // before withRow: never await the pool while holding its connection
+    const res = await withRow(req.snow, (s, now) => {
+      if (!s.unlocked) return LOCKED;
+      const fail = (code, error) => ({ fail: { code, error } });
+      if (b.action === 'start') {
+        if (!days.includes(game.athens(now).date)) return fail(404, 'Not found.');
+        const host = hosts.find((h) => h.key === b.host && h.char_id !== req.snow.charId);
+        if (!host) return fail(404, 'Αυτή η πόρτα δεν υπάρχει πια.');
+        const song = b.song === `h:${host.key}` && host.owner ? carols.hostSong(host.key, host.clan) : carols.SONG_BY_ID.get(b.song);
+        if (!song) return fail(400, 'Unknown song.');
+        const speed = Number(b.speed);
+        if (!Number.isInteger(speed) || speed < 0 || speed > carols.stageFor(s.tool)) return fail(400, 'Pick a speed you have unlocked.');
+        const left = s.stats.carol_run; // a song never finished (tab closed, another door): kept as started-only
+        if (left?.host) s.carols.push(carolRow(left, hosts.find((h) => h.key === left.host)?.name));
+        const run = { id: crypto.randomBytes(6).toString('hex'), host: host.key, song: song.id, clan: host.clan, speed, seed: crypto.randomInt(2 ** 31), at: now };
+        s.stats.carol_run = run;
+        return { run: { id: run.id, ...carols.chart(song, run.speed, run.seed) } };
+      }
+      const run = s.stats.carol_run;
+      if (!run || run.id !== b.run) return fail(409, 'Αυτό το τραγούδι τελείωσε. Χτύπα ξανά την πόρτα.');
+      delete s.stats.carol_run;
+      const night = game.athens(run.at).date; // a song that runs past midnight counts for the night it started
+      const elapsed = now - run.at;
+      const song = carols.songById(run.song, run.clan);
+      if (!song) return fail(409, 'Αυτό το τραγούδι τελείωσε. Χτύπα ξανά την πόρτα.');
+      const expired = elapsed > carols.RUN_MAX_MS;
+      const j = carols.judge(carols.chart(song, run.speed, run.seed), expired ? {} : b, elapsed);
+      const host = hosts.find((h) => h.key === run.host) || { name: '???', clan: null, res: 0 };
+      carolNight(s, night);
+      // every song pays for what was played; the first good song at a door tonight pays in full
+      const repeat = s.stats.carol_hosts.includes(run.host);
+      const first = !repeat && j.grade !== 'F';
+      const rw = days.includes(night)
+        ? carols.reward({ perSec: game.perSec(s), grade: j.grade, acc: j.acc, res: host.res, speed: run.speed, stage: carols.stageFor(s.tool), paidSecs: s.stats.carol_paid_s, repeat, encore: j.encore })
+        : { secs: 0, amount: 0 };
+      if (rw.amount > 0) {
+        s.balance += rw.amount;
+        s.total += rw.amount;
+        s.stats.carol_paid_s += rw.secs;
+      }
+      if (first) { s.stats.carol_hosts.push(run.host); game.bump(s, 'carol_visits'); }
+      if (first || rw.amount > 0) s.log(first ? 'carol' : 'carol_more', run.host, rw.amount); // 'carol' = the host is told who sang (GET /api/snow/me)
+      // the keepsake: a light on your καραβάκι from every door you sang at well, kept all season
+      if (!Array.isArray(s.stats.carol_orn)) s.stats.carol_orn = [];
+      const ornNew = j.grade !== 'F' && !s.stats.carol_orn.includes(run.host);
+      if (ornNew) s.stats.carol_orn.push(run.host);
+      if (j.score > 0) s.log('carol_score', String(run.song).slice(0, 32), j.score); // tonight's board
+      if (j.perfect) game.bump(s, 'carol_perfect');
+      s.stats.carol_best = Math.max(Number(s.stats.carol_best) || 0, j.score);
+      s.carols.push(carolRow(run, host.name, {
+        grade: j.grade, hits: j.hits, tiles: j.tiles, encore: j.encore, score: j.score, perfect: j.perfect ? 1 : 0,
+        reward: rw.amount, first_treat: first && rw.amount > 0 ? 1 : 0, again: repeat ? 1 : 0, orn_new: ornNew ? 1 : 0, expired: expired ? 1 : 0, ended_at: now,
+      }));
+      return {
+        result: {
+          grade: j.grade, hits: j.hits, tiles: j.tiles, encore: j.encore, score: j.score, perfect: j.perfect,
+          reward: rw.amount, repeat, capped: rw.amount === 0 && s.stats.carol_paid_s >= carols.NIGHT_CAP_SECS - 1,
+          orn_new: ornNew, orn_count: s.stats.carol_orn.length,
+          line: carols.doorLine(host.name, host.clan, j.grade),
+          treat: rw.amount > 0 ? carols.treatFor(host.res) : null,
+          best: s.stats.carol_best,
+          paid_s: s.stats.carol_paid_s,
+        },
+      };
+    });
+    return send(reply, req.snow, res, res.out?.run ? { run: res.out.run } : res.out?.result ? { result: res.out.result } : {});
   });
 
   // Keep my name out of the news bar's made-up gossip (real moments and the
@@ -1025,7 +1220,10 @@ module.exports = async function (fastify, opts) {
   // The live news bar (services/snowFeed.js): fetched when the window opens and
   // once a minute while it stays open.
   fastify.get('/api/snow/feed', pre, async (req) => {
-    const [feed, g, days] = await Promise.all([buildFeed(pool, req.snow), goalNow(), casinoDays()]);
+    const [feed, g, days, cdays] = await Promise.all([buildFeed(pool, req.snow), goalNow(), casinoDays(), carolDays()]);
+    if (cdays.includes(game.athens(Date.now()).date)) {
+      feed.lines = ['Κάλαντα απόψε! Πάρε το τρίγωνο και χτύπα τις πόρτες των havens της Αθήνας. Όσο καλύτερα τα πεις, τόσο μεγαλύτερο το κέρασμα.', ...feed.lines];
+    }
     if (casinoOpenOn(days, Date.now())) {
       // first in the news bar while Mike's Casino is open (only these lines say it exists)
       const bday = game.athens(Date.now()).md === '12-15';
@@ -1127,7 +1325,7 @@ module.exports = async function (fastify, opts) {
     const amount = Math.floor(Number(req.body?.amount));
     const secret = req.body?.secret === true; // secret admirer: the receiver is never shown who
     if (req.snow.practice || req.snow.admin) return reply.code(403).send({ error: 'Storyteller snow stays with the Storytellers.' });
-    if (!Number.isInteger(to) || to <= 0 || to === req.snow.charId) return reply.code(400).send({ error: 'Pick someone else.' });
+    if (!Number.isInteger(to) || (to <= 0 && to !== game.THYMIOS.id) || to === req.snow.charId) return reply.code(400).send({ error: 'Pick someone else.' }); // Θύμιος (ST Kikos) sends and receives like a player; other admins do neither (user 12-15)
     if (!Number.isFinite(amount) || amount < game.GIFT_MIN) return reply.code(400).send({ error: `Send at least ${game.GIFT_MIN} snow.` });
     const res = await withRow(req.snow, async (s, now, conn) => {
       if (!s.unlocked) return LOCKED;

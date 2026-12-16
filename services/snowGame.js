@@ -374,6 +374,9 @@ const ACHIEVEMENTS = [
   { id: 'prestige_50', name: 'Μεθουσέλας', desc: 'Reach Blood Potency 50.', test: (s) => (Number(s.prestige) || 0) >= 50 },
   { id: 'perks_all', name: 'Δεσμός Αίματος', desc: 'Buy every Blood Bond perk.', test: (s) => PERKS.every((x) => hasPerk(s, x.id)) },
   { id: 'nights_20', name: 'Είκοσι Νύχτες', desc: 'Play on 20 different nights.', test: (s) => stat(s, 'nights') >= 20 },
+  // Κάλαντα (services/snowCarols.js, 12-16): carol_visits = havens that paid a treat
+  { id: 'carols_10', name: 'Κάλαντα σε Δέκα Πόρτες', desc: 'Sing carols at 10 havens.', test: (s) => stat(s, 'carol_visits') >= 10 },
+  { id: 'carol_boat_25', name: 'Φωταγωγημένο Καραβάκι', desc: 'Light 25 lights on your καραβάκι (sing well at 25 different doors).', test: (s) => Array.isArray(s.stats?.carol_orn) && s.stats.carol_orn.length >= 25 },
   // Secret: hidden until earned; each adds to the Diablerie bonus, not the badge bonus.
   { id: 'night_owl', secret: true, name: 'Κουκουβάγια', desc: 'Play between 03:00 and 05:00.', test: (s, t) => [3, 4].includes(athens(t).hour) },
   { id: 'xmas_day', secret: true, name: 'Χριστούγεννα στο Φτυάρι', desc: 'Play on Christmas Day.', test: (s, t) => athens(t).md === '12-25' },
@@ -382,6 +385,7 @@ const ACHIEVEMENTS = [
   { id: 'santa', secret: true, name: 'Ο Αληθινός Άγιος Βασίλης', desc: 'Send 10 gifts.', test: (s) => stat(s, 'gifts') >= 10 },
   { id: 'hunted', secret: true, name: 'Θήραμα', desc: 'Lose to the Hunter 5 times.', test: (s) => stat(s, 'hunter_losses') >= 5 },
   { id: 'claws_only', secret: true, name: 'Με τα Νύχια', desc: 'Clear a million snow without a single helper.', test: (s) => s.total >= 1e6 && helperTotal(s) === 0 && !(Number(s.prestige) > 0) }, // Diablerie empties helpers: not this
+  { id: 'carol_perfect', secret: true, name: 'Χρυσό Τρίγωνο', desc: 'Play a whole carol without missing a single tile.', test: (s) => stat(s, 'carol_perfect') >= 1 },
   { id: 'long_sleep', secret: true, name: 'Ύπνος του Δικαίου', desc: 'Stay away long enough that your helpers stop working.', test: (s) => stat(s, 'long_sleep') >= 1 },
 ];
 const SECRET_IDS = new Set(ACHIEVEMENTS.filter((a) => a.secret).map((a) => a.id));
