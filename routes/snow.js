@@ -357,13 +357,13 @@ module.exports = async function (fastify, opts) {
       ? { secs: Math.round(res.made.secs), amount: res.made.amount } : null;
     // Gifts not yet shown: who sent them (null for a secret admirer, never leaked), then marked seen.
     const [inbox] = await pool.query(
-      `SELECT gf.id, gf.landed, gf.will, IF(gf.secret, NULL, c.name) AS from_name
+      `SELECT gf.id, gf.landed, gf.will, gf.note, IF(gf.secret, NULL, c.name) AS from_name
          FROM snow_gifts gf LEFT JOIN ${game.CHARS_SQL} c ON c.id = gf.from_char
         WHERE gf.season = ? AND gf.to_char = ? AND gf.seen = 0 ORDER BY gf.id`,
       [req.snow.season, req.snow.charId]
     );
     if (inbox.length) await pool.query('UPDATE snow_gifts SET seen = 1 WHERE id IN (?)', [inbox.map((r) => r.id)]);
-    const gifts = inbox.map((r) => ({ from: r.from_name, landed: Number(r.landed), ...(r.will ? { will: true } : {}) }));
+    const gifts = inbox.map((r) => ({ from: r.from_name, landed: Number(r.landed), ...(r.will ? { will: true } : {}), ...(r.note ? { note: r.note } : {}) }));
     return send(reply, req.snow, res, { away, gifts, carolers: res.out?.carolers || [] });
   });
 
@@ -1324,6 +1324,7 @@ module.exports = async function (fastify, opts) {
     const to = Number(req.body?.to);
     const amount = Math.floor(Number(req.body?.amount));
     const secret = req.body?.secret === true; // secret admirer: the receiver is never shown who
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 200) : ''; // optional comment shown to the receiver
     if (req.snow.practice || req.snow.admin) return reply.code(403).send({ error: 'Storyteller snow stays with the Storytellers.' });
     if (!Number.isInteger(to) || (to <= 0 && to !== game.THYMIOS.id) || to === req.snow.charId) return reply.code(400).send({ error: 'Pick someone else.' }); // Θύμιος (ST Kikos) sends and receives like a player; other admins do neither (user 12-15)
     if (!Number.isFinite(amount) || amount < game.GIFT_MIN) return reply.code(400).send({ error: `Send at least ${game.GIFT_MIN} snow.` });
@@ -1344,8 +1345,8 @@ module.exports = async function (fastify, opts) {
       game.bump(s, 'gifts');
       s.log('gift', to, amount);
       await conn.query(
-        'INSERT INTO snow_gifts (season, from_char, to_char, amount, landed, secret, at_utc) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        [req.snow.season, req.snow.charId, to, amount, landed, secret ? 1 : 0, utc(now)]
+        'INSERT INTO snow_gifts (season, from_char, to_char, amount, landed, secret, note, at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [req.snow.season, req.snow.charId, to, amount, landed, secret ? 1 : 0, note || null, utc(now)]
       );
       await payAade(conn, req.snow.season, amount - landed);
       return { landed };

@@ -278,8 +278,8 @@ describe('snow game routes', () => {
     await pool.query("INSERT INTO characters (user_id, name, clan, sheet) VALUES (?, 'Cara', 'Toreador', '{}')", [cara.user.id]);
     await call(cara, 'POST', '/api/snow/golden');
     await setRow(cara, 'g.balance = 100000');
-    expect((await call(cara, 'POST', '/api/snow/gift', { to: b.id, amount: 1000, secret: true })).statusCode).toBe(200);
-    expect((await call(bob, 'GET', '/api/snow/me')).json().gifts).toEqual([{ from: null, landed: 900 }]);
+    expect((await call(cara, 'POST', '/api/snow/gift', { to: b.id, amount: 1000, secret: true, note: '  Happy Christmas  ' })).statusCode).toBe(200);
+    expect((await call(bob, 'GET', '/api/snow/me')).json().gifts).toEqual([{ from: null, landed: 900, note: 'Happy Christmas' }]); // comment trimmed, still anonymous
   });
 
   it('Θύμιος (the ST Kikos admin) sends and receives gifts; other admins do neither', async () => {

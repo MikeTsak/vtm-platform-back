@@ -14,6 +14,7 @@ const PRODUCTION_ORIGINS = [
   'https://portal.attlarp.gr',
   'https://wiki.attlarp.gr',
   'https://h.attlarp.gr',
+  'https://tickets.attlarp.gr',
 ];
 
 const LOCAL_ORIGINS = [
