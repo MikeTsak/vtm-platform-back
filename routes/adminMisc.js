@@ -31,7 +31,8 @@ module.exports = async function (fastify, opts) {
     try {
       const { title, date_string, description, is_elysium } = req.body;
       const elysium = is_elysium !== undefined ? !!is_elysium : /modern|elysium/i.test(title || '');
-      await pool.query('INSERT INTO events (title, date, description, is_elysium) VALUES (?, ?, ?, ?)', [title, new Date(date_string), description || null, elysium ? 1 : 0]);
+      const [ins] = await pool.query('INSERT INTO events (title, date, description, is_elysium) VALUES (?, ?, ?, ?)', [title, new Date(date_string), description || null, elysium ? 1 : 0]);
+      await require('../services/tickets').ensureDraft(pool, ins.insertId); // draft ticket page, unpublished
       reply.send({ ok: true });
     } catch (e) {
       log.err('Admin events create failed', { message: e.message });

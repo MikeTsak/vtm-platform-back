@@ -7,11 +7,15 @@
 //             POST /api/tickets/orders/:token/confirm   return-from-payment check, verified with Viva, never trusted from the browser
 //             GET/POST /api/tickets/viva/webhook  Viva's verification handshake and payment events (public, no cookie/Origin)
 //   Member    GET  /api/tickets/mine
-//   Admin     /api/admin/tickets/*                events, ticket types, orders, CSV, resend, receipt number, door check-in
+//             GET  /api/tickets/archive           nights already played (published), with their partner credit
+//             GET  /api/tickets/events/:id/invitation   the Keeper's invitation for this night, to an invited player only
+//   Admin     /api/admin/tickets/*                events, ticket types, orders (per event and all), CSV, resend, receipt number,
+//                                                 door check-in, test email
 // Dates live on the admin Calendar's `events` row; this module only adds the selling side (see migration 0102).
 const QRCode = require('qrcode');
 const { makeLimiter } = require('../services/guards');
-const { TicketError, createOrder, markPaid, confirmWithProvider, soldByType } = require('../services/tickets');
+const { icsEvent, TicketError, createOrder, markPaid, confirmWithProvider, soldByType, plainTitle } = require('../services/tickets');
+const { guestView } = require('../services/elysiumGuest');
 const ticketMail = require('../services/ticketMail');
 
 // "2026-05-30T19:00" / ISO -> Date; '' / null -> null; garbage -> 400
@@ -69,9 +73,9 @@ module.exports = async function (fastify, opts) {
       code: k.code, type: k.type_name, checked_in: !!k.checked_in_at, qr: await QRCode.toDataURL(k.code, { margin: 1, width: 320 }),
     }))) : [];
     return {
-      token: full.public_token, status: full.status, name: full.name, email: full.email, total_cents: full.total_cents, expires_at: full.expires_at,
+      token: full.public_token, status: full.status, name: full.name, email: full.email, emailed: !!full.emailed_at, total_cents: full.total_cents, expires_at: full.expires_at,
       receipt_ref: full.receipt_ref, items, tickets, calendar_url: full.calendar_url,
-      event: { title: full.title, starts_at: full.starts_at, ends_at: full.ends_at, location: full.location, location_url: full.location_url },
+      event: { id: full.ticket_event_id, title: full.title, starts_at: full.starts_at, ends_at: full.ends_at, location: full.location, location_url: full.location_url },
     };
   }
 
@@ -80,17 +84,65 @@ module.exports = async function (fastify, opts) {
   fastify.get('/api/tickets/events', { preHandler: [readLimiter] }, async (req, reply) => {
     try {
       const [rows] = await pool.query(
-        `SELECT te.id, te.location, te.location_url, te.ends_at, te.max_per_order, te.sales_open_at, te.sales_close_at,
-                e.title, e.date AS starts_at, e.description,
+        `SELECT te.id, te.location, te.location_url, te.partner, te.ends_at, te.max_per_order, te.sales_open_at, te.sales_close_at,
+                e.id AS event_id, e.title, e.date AS starts_at, e.description, e.is_elysium,
+                (SELECT ei.published_at IS NOT NULL FROM elysium_invitations ei WHERE ei.event_id = e.id) AS has_invitation,
                 (te.sales_open_at IS NULL OR te.sales_open_at <= NOW()) AS opened, (COALESCE(te.sales_close_at, e.date) >= NOW()) AS not_closed
          FROM ticket_events te JOIN events e ON e.id = te.event_id
          WHERE te.published = 1 AND COALESCE(te.ends_at, e.date) >= NOW() ORDER BY e.date`);
       const events = [];
       for (const r of rows) {
         const types = await eventTypes(r.id);
-        events.push({ ...r, opened: !!r.opened, not_closed: !!r.not_closed, on_sale: !!r.opened && !!r.not_closed, types });
+        events.push({
+          ...r, title: plainTitle(r.title), is_elysium: !!r.is_elysium, has_invitation: !!r.has_invitation,
+          opened: !!r.opened, not_closed: !!r.not_closed, on_sale: !!r.opened && !!r.not_closed, types,
+        });
       }
       return { events };
+    } catch (e) { return fail(reply, e); }
+  });
+
+  // Nights already played. Attendance stays in the admin view.
+  fastify.get('/api/tickets/archive', { preHandler: [readLimiter] }, async (req, reply) => {
+    try {
+      const [rows] = await pool.query(
+        `SELECT te.id, te.location, te.partner, e.title, e.date AS starts_at, e.description, e.is_elysium
+         FROM ticket_events te JOIN events e ON e.id = te.event_id
+         WHERE te.published = 1 AND COALESCE(te.ends_at, e.date) < NOW() ORDER BY e.date DESC LIMIT 100`);
+      return { events: rows.map((r) => ({ ...r, title: plainTitle(r.title), is_elysium: !!r.is_elysium })) };
+    } catch (e) { return fail(reply, e); }
+  });
+
+  // "Add to calendar" for a night, before or after buying: a .ics file (Apple, Outlook, Google import).
+  fastify.get('/api/tickets/events/:id/calendar.ics', { preHandler: [readLimiter] }, async (req, reply) => {
+    try {
+      const [[r]] = await pool.query(
+        `SELECT te.id, te.location, te.ends_at, e.title, e.date AS starts_at FROM ticket_events te JOIN events e ON e.id = te.event_id
+         WHERE te.id = ? AND te.published = 1`, [Number(req.params.id)]);
+      if (!r) throw new TicketError(404, 'Event not found');
+      const base = (process.env.TICKETS_BASE_URL || 'https://tickets.attlarp.gr').replace(/\/$/, '');
+      return reply.header('Content-Type', 'text/calendar; charset=utf-8').header('Content-Disposition', 'attachment; filename="athens-through-time.ics"')
+        .send(icsEvent({ uid: `night-${r.id}`, title: plainTitle(r.title), start: r.starts_at, end: r.ends_at, location: r.location, url: `${base}/event/${r.id}` }));
+    } catch (e) { return fail(reply, e); }
+  });
+
+  // The in-character side of the night. Same rule as the portal (services/elysiumGuest.js): only an invited
+  // player reads the letter; the barred and the blood-hunted learn that they are not welcome, never where.
+  // Buying a ticket is not affected: the invitation is fiction, the seat at the venue is real.
+  fastify.get('/api/tickets/events/:id/invitation', { preHandler: [readLimiter, authRequired] }, async (req, reply) => {
+    try {
+      const [[te]] = await pool.query('SELECT event_id FROM ticket_events WHERE id = ? AND published = 1', [Number(req.params.id)]);
+      if (!te) throw new TicketError(404, 'Event not found');
+      const { inv, character, status } = await guestView(pool, te.event_id, req.user.id);
+      reply.header('Cache-Control', 'no-store');
+      return {
+        status,
+        character: character ? { name: character.name, clan: character.clan } : null,
+        invitation: status === 'invited' ? {
+          name: inv.name, location: inv.location, salutation: inv.salutation, body: inv.body,
+          dress_code: inv.dress_code, signature: inv.signature,
+        } : null,
+      };
     } catch (e) { return fail(reply, e); }
   });
 
@@ -203,22 +255,32 @@ module.exports = async function (fastify, opts) {
         `SELECT te.*, e.title, e.date AS starts_at,
            (SELECT COUNT(*) FROM tickets t JOIN ticket_orders o ON o.id = t.order_id WHERE o.ticket_event_id = te.id AND o.status = 'paid') AS seats_sold,
            (SELECT COUNT(*) FROM tickets t JOIN ticket_orders o ON o.id = t.order_id WHERE o.ticket_event_id = te.id AND o.status = 'paid' AND t.checked_in_at IS NOT NULL) AS checked_in,
-           (SELECT COALESCE(SUM(total_cents), 0) FROM ticket_orders o WHERE o.ticket_event_id = te.id AND o.status = 'paid') AS revenue_cents
+           (SELECT COALESCE(SUM(total_cents), 0) FROM ticket_orders o WHERE o.ticket_event_id = te.id AND o.status = 'paid') AS revenue_cents,
+           (SELECT COUNT(*) FROM ticket_orders o WHERE o.ticket_event_id = te.id AND o.status = 'paid' AND o.receipt_ref IS NULL) AS needs_receipt,
+           (SELECT COUNT(*) FROM event_attendance a WHERE a.event_id = te.event_id AND a.present = 1) AS marked_present,
+           (SELECT COUNT(*) FROM event_attendance a WHERE a.event_id = te.event_id AND a.present = 0) AS marked_absent
          FROM ticket_events te JOIN events e ON e.id = te.event_id ORDER BY e.date DESC`);
-      for (const r of rows) r.types = await eventTypes(r.id, { all: true });
+      for (const r of rows) { r.title = plainTitle(r.title); r.types = await eventTypes(r.id, { all: true }); }
       // calendar events that are not on sale yet: the picker for "sell tickets for this event"
       const [available] = await pool.query(
         'SELECT e.id, e.title, e.date FROM events e WHERE e.date >= NOW() - INTERVAL 1 DAY AND e.id NOT IN (SELECT event_id FROM ticket_events) ORDER BY e.date');
-      return { events: rows, calendar_events: available };
+      for (const a of available) a.title = plainTitle(a.title);
+      return { events: rows, calendar_events: available, smtp_ready: !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS), payments_ready: provider.configured(), viva_env: provider.env?.() || null };
     } catch (e) { return fail(reply, e); }
   });
 
   const EVENT_FIELDS = {
     location: (v) => String(v || '').slice(0, 255) || null,
-    location_url: (v) => String(v || '').slice(0, 500) || null,
+    location_url: (v) => {
+      const s = String(v || '').trim().slice(0, 500);
+      if (s && !/^https:\/\/[^\s"'<>]+$/.test(s)) throw new TicketError(400, 'The map link must be an https:// address');
+      return s || null; // it ends up as a link in the shop and the email
+    },
     ends_at: when, sales_open_at: when, sales_close_at: when,
     max_per_order: (v) => { const n = Number(v); if (!Number.isInteger(n) || n < 1 || n > 50) throw new TicketError(400, 'max_per_order must be 1-50'); return n; },
     published: (v) => (v ? 1 : 0),
+    partner: (v) => String(v || '').trim().slice(0, 120) || null,
+    attendance: (v) => { if (v === null || v === '' || v === undefined) return null; const n = Number(v); if (!Number.isInteger(n) || n < 0 || n > 100000) throw new TicketError(400, 'Invalid attendance'); return n; },
   };
   const TYPE_FIELDS = {
     name: (v) => { const s = String(v || '').trim().slice(0, 120); if (!s) throw new TicketError(400, 'Name is required'); return s; },
@@ -281,11 +343,93 @@ module.exports = async function (fastify, opts) {
     } catch (e) { return fail(reply, e); }
   });
 
-  const ORDERS_SQL = `SELECT o.id, o.status, o.name, o.email, o.phone, o.user_id, o.total_cents, o.receipt_ref, o.provider_txn_id, o.paid_at, o.emailed_at, o.created_at,
+  const ORDER_COLS = `o.id, o.ticket_event_id, o.status, o.name, o.email, o.phone, o.user_id, o.total_cents, o.receipt_ref, o.provider_txn_id, o.paid_at, o.emailed_at, o.created_at,
+      (SELECT c.name FROM characters c WHERE c.user_id = o.user_id ORDER BY (COALESCE(c.is_ex, 0) + COALESCE(c.is_deceased, 0)), c.id LIMIT 1) AS character_name,
       (SELECT GROUP_CONCAT(CONCAT(i.qty, 'x ', tt.name) SEPARATOR ', ') FROM ticket_order_items i JOIN ticket_types tt ON tt.id = i.ticket_type_id WHERE i.order_id = o.id) AS items,
       (SELECT COUNT(*) FROM tickets t WHERE t.order_id = o.id) AS seats,
-      (SELECT COUNT(*) FROM tickets t WHERE t.order_id = o.id AND t.checked_in_at IS NOT NULL) AS checked_in
-    FROM ticket_orders o WHERE o.ticket_event_id = ? AND o.status IN ('paid', 'refunded', 'pending') ORDER BY o.id DESC`;
+      (SELECT COUNT(*) FROM tickets t WHERE t.order_id = o.id AND t.checked_in_at IS NOT NULL) AS checked_in`;
+
+  // Every purchase across all nights, newest first: the admin's "past purchases" ledger. q matches name, email,
+  // order number or receipt; status=paid|refunded|pending|no_receipt.
+  fastify.get('/api/admin/tickets/orders', admin, async (req, reply) => {
+    try {
+      const where = ["o.status IN ('paid', 'refunded', 'pending')"]; const vals = [];
+      const st = String(req.query?.status || '');
+      if (st === 'no_receipt') where.push("o.status = 'paid' AND o.receipt_ref IS NULL");
+      else if (['paid', 'refunded', 'pending'].includes(st)) { where.push('o.status = ?'); vals.push(st); }
+      const q = String(req.query?.q || '').trim().slice(0, 100);
+      if (q) {
+        where.push('(o.name LIKE ? OR o.email LIKE ? OR o.receipt_ref LIKE ? OR o.id = ?)');
+        vals.push(`%${q}%`, `%${q}%`, `%${q}%`, Number(q.replace(/^#/, '')) || 0);
+      }
+      const [orders] = await pool.query(
+        `SELECT ${ORDER_COLS}, e.title AS event_title, e.date AS event_date FROM ticket_orders o
+         JOIN ticket_events te ON te.id = o.ticket_event_id JOIN events e ON e.id = te.event_id
+         WHERE ${where.join(' AND ')} ORDER BY o.id DESC LIMIT 300`, vals);
+      for (const o of orders) o.event_title = plainTitle(o.event_title);
+      return { orders };
+    } catch (e) { return fail(reply, e); }
+  });
+
+  // ---- attendance: who was at a night (events.id). Every character a player ever had, with a face and their mark.
+  // Old ones are included on purpose (died, left, retired during the season but were there earlier); `status`
+  // says why, and the active ones come first. Only hidden characters are left out.
+  fastify.get('/api/admin/tickets/attendance/:eventId', admin, async (req, reply) => {
+    try {
+      const eventId = Number(req.params.eventId);
+      const [[ev]] = await pool.query('SELECT id FROM events WHERE id = ?', [eventId]);
+      if (!ev) throw new TicketError(404, 'Night not found');
+      const [rows] = await pool.query(
+        `SELECT c.id, c.name, c.clan, COALESCE(c.avatar_url_thumb, c.avatar_url, c.image_url) AS photo, a.present,
+           CASE WHEN COALESCE(c.is_deceased, 0) = 1 THEN 'deceased' WHEN COALESCE(c.is_exiled, 0) = 1 THEN 'exiled'
+                WHEN COALESCE(c.is_left, 0) = 1 THEN 'left' WHEN COALESCE(c.is_ex, 0) = 1 THEN 'ex'
+                WHEN c.user_id IS NULL THEN 'retired' ELSE 'active' END AS status
+         FROM characters c LEFT JOIN event_attendance a ON a.character_id = c.id AND a.event_id = ?
+         WHERE (c.user_id IS NOT NULL OR c.retired_user_id IS NOT NULL) AND COALESCE(c.is_hidden, 0) = 0
+         ORDER BY (CASE WHEN COALESCE(c.is_deceased, 0) + COALESCE(c.is_exiled, 0) + COALESCE(c.is_left, 0) + COALESCE(c.is_ex, 0) = 0 AND c.user_id IS NOT NULL THEN 0 ELSE 1 END), c.name`, [eventId]);
+      return { characters: rows.map((r) => ({ ...r, present: r.present == null ? null : !!r.present })) };
+    } catch (e) { return fail(reply, e); }
+  });
+
+  // present: true | false | null (clear the mark). A bulk call (ids[]) sets many at once, e.g. "everyone present".
+  fastify.put('/api/admin/tickets/attendance/:eventId', admin, async (req, reply) => {
+    try {
+      const eventId = Number(req.params.eventId);
+      const b = req.body || {};
+      const ids = [...new Set((Array.isArray(b.ids) ? b.ids : [b.character_id]).map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+      if (!ids.length || ids.length > 500) throw new TicketError(400, 'Choose characters');
+      if (b.present !== true && b.present !== false && b.present !== null) throw new TicketError(400, 'present must be true, false or null');
+      const [[ev]] = await pool.query('SELECT id FROM events WHERE id = ?', [eventId]);
+      if (!ev) throw new TicketError(404, 'Night not found');
+      if (b.present === null) {
+        await pool.query('DELETE FROM event_attendance WHERE event_id = ? AND character_id IN (?)', [eventId, ids]);
+      } else {
+        await pool.query(
+          `INSERT INTO event_attendance (event_id, character_id, present, marked_by)
+           SELECT ?, c.id, ?, ? FROM characters c WHERE c.id IN (?)
+           ON DUPLICATE KEY UPDATE present = VALUES(present), marked_by = VALUES(marked_by)`,
+          [eventId, b.present ? 1 : 0, req.user.id, ids]);
+      }
+      return { ok: true };
+    } catch (e) { return fail(reply, e); }
+  });
+
+  // The real confirmation template with made-up codes and a TEST banner, to any address; writes nothing.
+  fastify.post('/api/admin/tickets/test-email', admin, async (req, reply) => {
+    try {
+      const to = String(req.body?.to || '').trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(to)) throw new TicketError(400, 'A valid email is required');
+      const r = await (opts.sendTestEmail || ticketMail.sendTestEmail)(pool, to, req.body?.locale);
+      log.info('Ticket test email sent', { by: req.user.id, accepted: r.accepted?.length || 0 });
+      return { ok: true, ...r };
+    } catch (e) {
+      if (e instanceof TicketError) return fail(reply, e);
+      log.err('Ticket test email failed', { message: e.message });
+      return reply.status(502).send({ error: e.message });
+    }
+  });
+
+  const ORDERS_SQL = `SELECT ${ORDER_COLS} FROM ticket_orders o WHERE o.ticket_event_id = ? AND o.status IN ('paid', 'refunded', 'pending') ORDER BY o.id DESC`;
 
   fastify.get('/api/admin/tickets/events/:id/orders', admin, async (req, reply) => {
     try { return { orders: (await pool.query(ORDERS_SQL, [Number(req.params.id)]))[0] }; } catch (e) { return fail(reply, e); }

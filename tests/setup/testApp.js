@@ -180,6 +180,7 @@ function buildTestApp(pool) {
   app.register(require('../../routes/tickets'), {
     pool, log: testLog, authRequired, optionalAuth, requireAdmin, buyLimiter: noopLimiter, readLimiter: noopLimiter,
     provider: app.testProvider = { configured: () => true, checkoutUrl: (c) => `https://pay.test/${c}`, createPaymentOrder: async () => String(Date.now()) + Math.floor(Math.random() * 1000), getTransaction: async () => ({}), getWebhookKey: async () => 'KEY' },
+    sendTestEmail: async (_p, to) => { (app.testTicketTestEmails ||= []).push(to); return { messageId: 'x', accepted: [to] }; },
     sendOrderEmail: async (p, id) => { (app.testTicketEmails ||= []).push(id); await p.query('UPDATE ticket_orders SET emailed_at = NOW() WHERE id = ?', [id]); return true; },
   });
   app.register(require('../../routes/jobs'), { pool, authRequired, requireAdmin });

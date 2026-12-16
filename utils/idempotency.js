@@ -156,7 +156,12 @@ async function purgeOldIdempotencyKeys() {
     'DELETE FROM idempotency_keys WHERE created_at < (NOW() - INTERVAL ? HOUR)',
     [RETENTION_HOURS]
   );
-  return result.affectedRows;
+  // The snow game POSTs a click many times a second and each row keeps a ~16 KB game state: 250k rows = 4 GB in
+  // three days. A retry of a click only makes sense within seconds, so these rows live one hour, not 48.
+  const [hot] = await pool.query(
+    "DELETE FROM idempotency_keys WHERE request_path LIKE '/api/snow/%' AND created_at < (NOW() - INTERVAL 1 HOUR) LIMIT 50000"
+  );
+  return result.affectedRows + hot.affectedRows;
 }
 
 // POSTs that are harmless to repeat and frequent enough that a row per call

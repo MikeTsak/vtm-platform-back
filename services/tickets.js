@@ -164,6 +164,9 @@ async function confirmWithProvider(pool, order, txnId, provider) {
   return { paid: true, first: await markPaid(pool, order.id, txnId) };
 }
 
+// Calendar titles carry emoji markers ("🏙️ Modern Day Event IV"); the shop, the email and Viva show the words only.
+const plainTitle = (t) => String(t || '').replace(/[\p{Extended_Pictographic}\u{FE0F}\u{200D}]/gu, '').replace(/\s{2,}/g, ' ').trim();
+
 const pad = (n) => String(n).padStart(2, '0');
 // Europe/Athens wall clock as YYYYMMDDTHHMMSS, which is what Google wants together with ctz
 function athensStamp(date) {
@@ -185,4 +188,54 @@ function googleCalendarUrl({ title, start, end, location, details }) {
   return `https://calendar.google.com/calendar/render?${q}`;
 }
 
-module.exports = { HOLD_MINUTES, TicketError, createOrder, markPaid, confirmWithProvider, soldByType, googleCalendarUrl, newToken };
+// A new Calendar night gets a draft ticket page at once (unpublished, so nothing is on sale), set up like the
+// latest night that had tickets: venue, map, per-order limit and its ticket types with their prices. The admin
+// only checks it and presses Publish. Never throws: a Calendar save must not fail because of the shop.
+async function ensureDraft(pool, eventId) {
+  try {
+    const [[prev]] = await pool.query(
+      'SELECT te.* FROM ticket_events te WHERE EXISTS (SELECT 1 FROM ticket_types tt WHERE tt.ticket_event_id = te.id) ORDER BY te.id DESC LIMIT 1');
+    const [r] = await pool.query(
+      'INSERT IGNORE INTO ticket_events (event_id, location, location_url, max_per_order, published) VALUES (?, ?, ?, ?, 0)',
+      [eventId, prev?.location || null, prev?.location_url || null, prev?.max_per_order || 6]);
+    if (!r.affectedRows || !prev) return r.insertId || null;
+    await pool.query(
+      `INSERT INTO ticket_types (ticket_event_id, name, description, price_cents, capacity, sort_order, active)
+       SELECT ?, name, description, price_cents, capacity, sort_order, 1 FROM ticket_types WHERE ticket_event_id = ? AND active = 1`,
+      [r.insertId, prev.id]);
+    return r.insertId;
+  } catch (e) {
+    require('../logger').log.err('Ticket draft for new event failed', { event_id: eventId, message: e.message });
+    return null;
+  }
+}
+
+// An iCalendar file (Apple Calendar, Outlook, Google via import) for one night. UTC times, so no time zone block
+// is needed; a reminder 3 hours before the start. Lines are folded at 75 octets as RFC 5545 asks.
+const icsEscape = (t) => String(t ?? '').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+const icsStamp = (d) => new Date(d).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+function fold(line) {
+  const out = []; let cur = '';
+  for (const ch of line) {
+    if (Buffer.byteLength(cur + ch) > (out.length ? 74 : 75)) { out.push(cur); cur = ch; } else cur += ch;
+  }
+  out.push(cur);
+  return out.join('\r\n ');
+}
+function icsEvent({ uid, title, start, end, location, url, description }) {
+  const s = new Date(start);
+  const e = end ? new Date(end) : new Date(s.getTime() + 4 * 3600 * 1000); // ponytail: 4 h when no end time is set
+  const lines = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Athens Through Time//Tickets//EL', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH',
+    'BEGIN:VEVENT', `UID:${uid}@tickets.attlarp.gr`, `DTSTAMP:${icsStamp(new Date())}`, `DTSTART:${icsStamp(s)}`, `DTEND:${icsStamp(e)}`,
+    `SUMMARY:${icsEscape(title)}`,
+    location ? `LOCATION:${icsEscape(location)}` : null,
+    url ? `URL:${url}` : null,
+    description ? `DESCRIPTION:${icsEscape(description)}` : null,
+    'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsEscape(title)}`, 'TRIGGER:-PT3H', 'END:VALARM',
+    'END:VEVENT', 'END:VCALENDAR',
+  ].filter(Boolean);
+  return lines.map(fold).join('\r\n') + '\r\n';
+}
+
+module.exports = { icsEvent, ensureDraft, plainTitle, HOLD_MINUTES, TicketError, createOrder, markPaid, confirmWithProvider, soldByType, googleCalendarUrl, newToken };

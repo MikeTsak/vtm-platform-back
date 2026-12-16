@@ -486,6 +486,141 @@ describe('live events and the city goal', () => {
   });
 });
 
+describe("the Helpers' strike", () => {
+  let admin;
+  const HOUR = 3600e3;
+  const strikeAt = (open, from, until) => setSetting('snow_strike', JSON.stringify({ id: 'strike-t', open_ms: Date.now() + open * HOUR, from_ms: Date.now() + from * HOUR, until_ms: Date.now() + until * HOUR }));
+  beforeAll(async () => {
+    admin = await registerUser(app);
+    await pool.query("UPDATE users SET role = 'admin' WHERE id = ?", [admin.user.id]);
+    const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: admin.email, password: admin.password } });
+    admin.cookie = login.cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+    await call(alice, 'POST', '/api/snow/golden'); // unlocked, and Alice owns helpers below
+    await pool.query("UPDATE snow_game g JOIN characters c ON c.id = g.character_id SET g.balance = 10000, g.helpers = '{\"thinblood\":10}', g.buff = NULL, g.buff_until_ms = NULL, g.halt_until_ms = NULL, g.tick_ms = ? WHERE c.user_id = ?", [Date.now(), alice.user.id]);
+  });
+  afterAll(async () => { await setSetting('snow_strike', ''); });
+
+  it('only admins set it, and the times must make sense', async () => {
+    const t = Date.now();
+    expect((await call(alice, 'POST', '/api/admin/snow/strike', { open_ms: t, from_ms: t + 1000, until_ms: t + 2000 })).statusCode).toBe(403);
+    expect((await call(admin, 'POST', '/api/admin/snow/strike', { open_ms: t, from_ms: t - 1, until_ms: t + 2000 })).statusCode).toBe(400);
+    expect((await call(admin, 'POST', '/api/admin/snow/strike', { open_ms: t, from_ms: t + 1000, until_ms: t + 3 * 24 * HOUR })).statusCode).toBe(400);
+    expect((await call(admin, 'POST', '/api/admin/snow/strike', { open_ms: t - HOUR, from_ms: t + HOUR, until_ms: t + 2 * HOUR })).statusCode).toBe(200);
+    expect((await call(alice, 'GET', '/api/snow/me')).json().strike).toMatchObject({ phase: 'open', joined: false });
+    await setSetting('snow_strike', '');
+  });
+
+  it('nothing shows before the union opens; dues come off the balance, once', async () => {
+    await strikeAt(1, 2, 3);
+    expect((await call(alice, 'GET', '/api/snow/me')).json().strike).toBeNull();
+    expect((await call(alice, 'POST', '/api/snow/strike/join')).statusCode).toBe(409);
+    await strikeAt(-1, 2, 3);
+    const before = (await call(alice, 'GET', '/api/snow/me')).json();
+    const r = await call(alice, 'POST', '/api/snow/strike/join');
+    expect(r.statusCode).toBe(200);
+    expect(r.json().strike).toMatchObject({ joined: true });
+    expect(r.json().strike.paid).toBeGreaterThanOrEqual(Math.floor(before.balance * 0.1)); // 10% of the balance, plus what the helpers made since
+    expect(r.json().balance + r.json().strike.paid).toBeGreaterThanOrEqual(before.balance); // production only adds: the dues are what came off
+    expect(r.json().total).toBeGreaterThanOrEqual(before.total); // balance only: the board total never drops
+    expect((await call(alice, 'POST', '/api/snow/strike/join')).statusCode).toBe(409);
+    expect((await call(alice, 'POST', '/api/snow/strike/claim')).statusCode).toBe(409); // not over
+    expect((await call(admin, 'POST', '/api/snow/strike/join')).statusCode).toBe(403);
+  });
+
+  it('during it the helpers pay the tier, and the members take their refund after, once', async () => {
+    await strikeAt(-3, -1, 1);
+    await call(alice, 'POST', '/api/snow/click', { count: 0 }); // settle into the strike
+    const me = (await call(alice, 'GET', '/api/snow/me')).json();
+    expect(me.strike.phase).toBe('on');
+    expect((await call(alice, 'POST', '/api/snow/strike/join')).statusCode).toBe(409); // closed
+    await strikeAt(-5, -3, -1);
+    const over = (await call(alice, 'GET', '/api/snow/me')).json();
+    expect(over.strike).toMatchObject({ phase: 'over', joined: true, claimed: false });
+    expect(over.per_sec).toBeGreaterThan(0);
+    expect(me.per_sec).toBeCloseTo(me.strike.pay * over.per_sec, 6); // the same helpers, paid the tier's share while it lasted
+    const claim = await call(alice, 'POST', '/api/snow/strike/claim');
+    expect(claim.statusCode).toBe(200);
+    expect(claim.json().reward).toBe(Math.floor(over.strike.paid * (1 + over.strike.share)));
+    expect(claim.json().strike).toBeNull(); // nothing left to show
+    expect((await call(alice, 'POST', '/api/snow/strike/claim')).statusCode).toBe(409);
+  });
+});
+
+describe('Η Πύλη του Ηλυσίου (the strike puzzle)', () => {
+  const gr = require('../services/snowGate');
+  const open = (from = -1, to = 5) => setSetting('snow_strike', JSON.stringify({ id: 'strike-s', open_ms: Date.now() + from * 3600e3, from_ms: Date.now() + (from + 1) * 3600e3, until_ms: Date.now() + to * 3600e3 }));
+  const bank = (amount) => pool.query(
+    "UPDATE snow_game g JOIN characters c ON c.id = g.character_id SET g.balance = ?, g.total = ?, g.helpers = '{}', g.buff = NULL, g.buff_until_ms = NULL, g.halt_until_ms = NULL, g.stats = JSON_REMOVE(g.stats, '$.gate_hour') WHERE c.user_id = ?",
+    [amount, amount, alice.user.id]);
+  const rewind = (ms) => pool.query(
+    "UPDATE snow_game g JOIN characters c ON c.id = g.character_id SET g.stats = JSON_SET(g.stats, '$.gate_run.at', JSON_EXTRACT(g.stats, '$.gate_run.at') - ?) WHERE c.user_id = ?", [ms, alice.user.id]);
+  const seedOf = async () => {
+    const [[r]] = await pool.query("SELECT JSON_EXTRACT(g.stats, '$.gate_run.seed') AS seed FROM snow_game g JOIN characters c ON c.id = g.character_id WHERE c.user_id = ?", [alice.user.id]);
+    return Number(r.seed);
+  };
+  const rightAnswers = (tier, seed) => gr.build(tier, seed).queue.map((c) => (c.forged ? 'out' : 'in'));
+  afterAll(async () => { await setSetting('snow_strike', ''); });
+
+  it('is closed until the union opens and after the strike', async () => {
+    await open(1, 5); // opens in an hour
+    expect((await call(alice, 'GET', '/api/snow/gate')).statusCode).toBe(404);
+    expect((await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 0 })).statusCode).toBe(404);
+    expect((await call(alice, 'GET', '/api/snow/me')).json().gate).toBeUndefined();
+    await open(-5, -1); // over
+    expect((await call(alice, 'GET', '/api/snow/gate')).statusCode).toBe(404);
+  });
+
+  it('the stake leaves the balance; the queue never says who is forged; a clean round pays by the tier', async () => {
+    await open();
+    await bank(100000);
+    expect((await call(alice, 'GET', '/api/snow/me')).json().gate).toEqual({ open: true });
+    expect((await call(alice, 'GET', '/api/snow/gate')).json().tiers).toHaveLength(gr.TIERS.length);
+    const start = await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 2 }); // 10%
+    expect(start.statusCode).toBe(200);
+    const { run } = start.json();
+    expect(run).toMatchObject({ stake: 10000, total: 12 });
+    expect(JSON.stringify(run)).not.toMatch(/forged|flaw/);
+    expect(start.json().balance).toBe(90000);
+    await rewind(60000); // the round has really been played
+    const fin = await call(alice, 'POST', '/api/snow/gate', { action: 'finish', run: run.id, decisions: rightAnswers(2, await seedOf()) });
+    expect(fin.statusCode).toBe(200);
+    expect(fin.json().result).toMatchObject({ mistakes: 0, stake: 10000, payout: gr.payout(10000, 0, 2) });
+    expect(fin.json().balance).toBe(90000 + gr.payout(10000, 0, 2));
+    expect(fin.json().total).toBe(100000 + gr.payout(10000, 0, 2) - 10000);
+    expect((await call(alice, 'POST', '/api/snow/gate', { action: 'finish', run: run.id, decisions: [] })).statusCode).toBe(409); // once
+    const [[bet]] = await pool.query("SELECT game, stake, payout FROM snow_casino_bets WHERE game = 'gate' ORDER BY id DESC LIMIT 1");
+    expect(bet).toMatchObject({ game: 'gate', stake: 10000 });
+  });
+
+  it('wrong answers are shown with their reason; a too-quick report is wrong; an abandoned round is a lost stake', async () => {
+    await bank(100000);
+    const { run } = (await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 1 })).json(); // 5%
+    await rewind(60000);
+    const flipped = rightAnswers(1, await seedOf()).map((d, i) => (i === 0 ? (d === 'in' ? 'out' : 'in') : d));
+    const one = (await call(alice, 'POST', '/api/snow/gate', { action: 'finish', run: run.id, decisions: flipped })).json().result;
+    expect(one.mistakes).toBe(1);
+    expect(one.wrong[0]).toMatchObject({ i: 0, reason: expect.any(String) });
+    await bank(100000);
+    const quick = (await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 0 })).json().run; // no time has passed
+    const r = await call(alice, 'POST', '/api/snow/gate', { action: 'finish', run: quick.id, decisions: rightAnswers(0, await seedOf()) });
+    expect(r.json().result.mistakes).toBe(quick.total);
+    await bank(100000);
+    await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 1 }); // 5000 staked, never finished
+    const again = await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 0 });
+    expect(again.json().total).toBeLessThan(100000); // the first stake was lost against the total too
+  });
+
+  it('refuses a stake below the minimum, and a thirteenth round in an hour', async () => {
+    await bank(500); // 1% = 5
+    expect((await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 0 })).statusCode).toBe(409);
+    await bank(10000000);
+    await pool.query(
+      "UPDATE snow_game g JOIN characters c ON c.id = g.character_id SET g.stats = JSON_SET(g.stats, '$.gate_hour', JSON_OBJECT('h', ?, 'n', ?)) WHERE c.user_id = ?",
+      [new Date().toISOString().slice(0, 13), gr.ROUNDS_PER_HOUR, alice.user.id]);
+    expect((await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 0 })).statusCode).toBe(429);
+  });
+});
+
 describe('admin snow never counts', () => {
   it("an admin's own character plays unranked, off every total, and cannot gift", async () => {
     const st = await registerUser(app);

@@ -307,7 +307,7 @@ const JOBS = [
   {
     // Every chat send stores an idempotency row (utils/idempotency.js): drop the
     // ones past the retry window. Plus dead one-time secrets, kept a week for the audit trail.
-    name: 'idempotency-purge', label: 'Housekeeping purge', cron: '20 0 * * *', boot: true, maxGapMin: DAY_MIN + 120,
+    name: 'idempotency-purge', label: 'Housekeeping purge', cron: '20 * * * *', boot: true, maxGapMin: 180, // hourly: the snow clicks fill idempotency_keys faster than a nightly run clears it
     async run() {
       const keys = await purgeOldIdempotencyKeys();
       const [pr] = await pool.query('DELETE FROM password_resets WHERE expires_at < NOW() - INTERVAL 7 DAY');

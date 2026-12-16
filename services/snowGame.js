@@ -176,6 +176,23 @@ function parseLive(raw) {
   return o && LIVE[o.kind] && Number.isFinite(o.from_ms) && Number.isFinite(o.until_ms) ? o : null;
 }
 
+// The Helpers' strike (app_settings snow_strike, { id, open_ms, from_ms, until_ms }): from open_ms
+// players can join the union (dues = STRIKE_DUES_SHARE of the balance, once); from from_ms to
+// until_ms every helper works only STRIKE_TIERS' pay share, set by how many of the playing
+// characters joined. Clicks are untouched (perClick has its own share of perSec, not of factorAt).
+// After until_ms each member takes the dues back, plus the union's share of them on top.
+const STRIKE_DUES_SHARE = 0.1;
+const STRIKE_DUES_MIN = 100;
+const STRIKE_TIERS = [{ share: 0.25, pay: 0.1 }, { share: 0.5, pay: 0.25 }, { share: 0.75, pay: 0.5 }];
+const strikePay = (share) => STRIKE_TIERS.reduce((pay, t) => (share >= t.share ? t.pay : pay), 0);
+const strikeActive = (strike, t) => !!strike && t >= strike.from_ms && t < strike.until_ms;
+function parseStrike(raw) {
+  const o = parseJson(raw, null);
+  return o && o.id && [o.open_ms, o.from_ms, o.until_ms].every(Number.isFinite) && o.open_ms < o.from_ms && o.from_ms < o.until_ms ? o : null;
+}
+// What a member gets back after the strike: the dues and the union's share of them again.
+const strikeRefund = (paid, share) => Math.floor(paid * (1 + share));
+
 const EVENT_DAYS = ['12-24', '12-31']; // Christmas Eve, New Year's Eve: production x EVENT_MULT
 const EVENT_MULT = 2;
 const ADVENT_SECS = 30 * 60;    // an advent present = this much production (at least ADVENT_MIN)
@@ -266,9 +283,10 @@ const eventDay = (nowMs) => EVENT_DAYS.includes(athens(nowMs).md);
 
 // How production is scaled at an instant: 0 while helpers are stopped, x7 in a
 // Frenzy, x2 on an event day.
-function factorAt(s, t, eventFrom, live = null) {
+function factorAt(s, t, eventFrom, live = null, strike = null) {
   if (Number(s.halt_until_ms) > t) return 0;
   let f = 1;
+  if (strikeActive(strike, t)) f *= strike.pay;
   if (liveActive(live, 'storm', t)) f *= STORM_MULT;
   if (s.buff && BUFFS[s.buff]?.prod > 1 && Number(s.buff_until_ms) > t) f *= BUFFS[s.buff].prod;
   if (eventFrom != null && t >= eventFrom) f *= EVENT_MULT;
@@ -278,20 +296,20 @@ function factorAt(s, t, eventFrom, live = null) {
 // Production since the last settle: capped at OFFLINE_CAP_SECS, integrated
 // piecewise over Frenzy, stopped helpers and an event day. (An event day only
 // counts when it is today: being away across one is not paid double.)
-function produced(s, nowMs, live = null) {
+function produced(s, nowMs, live = null, strike = null) {
   const from = s.tick_ms == null ? nowMs : Math.min(nowMs, Math.max(Number(s.tick_ms), nowMs - offlineCap(s) * 1000));
   const secs = Math.max(0, (nowMs - from) / 1000);
   const rate = perSec(s);
   if (!secs || !rate) return { secs, amount: 0 };
   const eventFrom = eventDay(nowMs) ? athens(nowMs).dayStart : null;
   const storm = live?.kind === 'storm' ? [live.from_ms, live.until_ms] : [];
-  const cuts = [from, nowMs, Number(s.buff_until_ms), Number(s.halt_until_ms), eventFrom, ...storm]
+  const cuts = [from, nowMs, Number(s.buff_until_ms), Number(s.halt_until_ms), eventFrom, ...storm, strike?.from_ms, strike?.until_ms]
     .filter((t) => Number.isFinite(t) && t >= from && t <= nowMs)
     .sort((a, b) => a - b);
   let amount = 0;
   for (let i = 0; i + 1 < cuts.length; i++) {
     const a = cuts[i], b = cuts[i + 1];
-    if (b > a) amount += rate * factorAt(s, (a + b) / 2, eventFrom, live) * ((b - a) / 1000);
+    if (b > a) amount += rate * factorAt(s, (a + b) / 2, eventFrom, live, strike) * ((b - a) / 1000);
   }
   return { secs, amount };
 }
@@ -459,5 +477,5 @@ module.exports = {
   BREACH_HALT_SECS, PRESTIGE_UNIT, PRESTIGE_BONUS, PERKS, PERK_BY_ID, hasPerk, offlineCap, startTool, prestigeNeed, repairPotency, noteNight, GIFT_MAX_SHARE, GIFT_MIN, GIFT_TAX, GIFT_COOLDOWN_SECS, HUNTER_TITHE, EVENT_MULT,
   toolAt, nextToolPrice, parseHelpers, parseList, parseStats, stat, bump, helperPrice, helperMult, prestigeFor, mult,
   perSec, perClick, buffActive, beastActive, halted, factorAt, eventDay, athens, produced, allowedClicks, hungerNow, feedHunger,
-  rollGolden, rollHunter, adventToday, adventPresent, checkAchievements, SECRET_IDS, LIVE, LIVE_MAX_MIN, STORM_MULT, RAIN_COOLDOWN_SECS, RAIN_LUCKY_SHARE, GOBLIN_CAP, GOBLIN_GAP_MS, GOBLIN_SECS, GOBLIN_MIN, liveActive, parseLive, secretCount, bloodBonus, seasonKey, seasonEnd, seasonOpen, seasonFinished, notePlay, activeSql, notAdminSql, THYMIOS, CHARS_SQL,
+  rollGolden, rollHunter, adventToday, adventPresent, checkAchievements, SECRET_IDS, LIVE, LIVE_MAX_MIN, STORM_MULT, STRIKE_DUES_SHARE, STRIKE_DUES_MIN, STRIKE_TIERS, strikePay, strikeActive, parseStrike, strikeRefund, RAIN_COOLDOWN_SECS, RAIN_LUCKY_SHARE, GOBLIN_CAP, GOBLIN_GAP_MS, GOBLIN_SECS, GOBLIN_MIN, liveActive, parseLive, secretCount, bloodBonus, seasonKey, seasonEnd, seasonOpen, seasonFinished, notePlay, activeSql, notAdminSql, THYMIOS, CHARS_SQL,
 };

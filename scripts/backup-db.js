@@ -116,7 +116,9 @@ function prune(dir) {
 async function backup({ quiet = false, skipMedia = false, onProgress } = {}) {
   const say = quiet ? () => {} : (...a) => console.log(...a);
   const report = typeof onProgress === 'function' ? onProgress : () => {};
-  const skipData = new Set(skipMedia ? MEDIA_TABLES : []);
+  // idempotency_keys is a 48 h retry cache of API responses (utils/idempotency.js), never game data. The snow game's
+  // clicks alone made it 7 GB on 2026-12-16 and stalled the whole backup on it: always structure only.
+  const skipData = new Set([...(skipMedia ? MEDIA_TABLES : []), 'idempotency_keys']);
   const dir = backupDir();
   fs.mkdirSync(dir, { recursive: true });
 

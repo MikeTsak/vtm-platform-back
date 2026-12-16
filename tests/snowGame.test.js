@@ -154,6 +154,34 @@ describe('live events', () => {
   });
 });
 
+describe("the Helpers' strike", () => {
+  const base = { helpers: g.parseHelpers({ thinblood: 1 }), upgrades: [], achievements: [], prestige: 0, stats: {}, perks: [] };
+  const now = Date.parse('2026-12-19T22:00:00Z'); // midnight Athens, the end of the strike
+  const strike = (pay) => ({ id: 's', from_ms: now - 7 * 3600e3, until_ms: now, pay });
+
+  it('pay follows the union tiers', () => {
+    expect([0, 0.24, 0.25, 0.5, 0.74, 0.75, 1].map(g.strikePay)).toEqual([0, 0, 0.1, 0.25, 0.25, 0.5, 0.5]);
+  });
+  it('production is the pay share inside the window only, also for a player away across it', () => {
+    const away = { ...base, tick_ms: now - 8 * 3600e3 }; // 1 h before the strike + the 7 h of it
+    expect(g.produced({ ...away }, now).amount).toBeCloseTo(8 * 3600, 3);
+    expect(g.produced({ ...away }, now, null, strike(0)).amount).toBeCloseTo(3600, 3);
+    expect(g.produced({ ...away }, now, null, strike(0.25)).amount).toBeCloseTo(3600 + 0.25 * 7 * 3600, 3);
+    expect(g.produced({ ...base, tick_ms: now - 3600e3 }, now + 3600e3, null, strike(0)).amount).toBeCloseTo(3600, 3); // after it ends: full again
+  });
+  it('the counter shows the pay share, 0 on a full strike', () => {
+    expect(g.factorAt(base, now - 1000, null, null, strike(0))).toBe(0);
+    expect(g.factorAt(base, now - 1000, null, null, strike(0.1))).toBe(0.1);
+    expect(g.factorAt(base, now + 1000, null, null, strike(0))).toBe(1);
+  });
+  it('refund is the dues plus the union share of them; parseStrike refuses junk', () => {
+    expect(g.strikeRefund(1000, 0.5)).toBe(1500);
+    expect(g.parseStrike('{"id":"a","open_ms":1,"from_ms":2,"until_ms":3}')).toMatchObject({ id: 'a' });
+    expect(g.parseStrike('{"id":"a","open_ms":5,"from_ms":2,"until_ms":3}')).toBeNull();
+    expect(g.parseStrike('oops')).toBeNull();
+  });
+});
+
 describe('Blood Potency repair (12-15 rule change)', () => {
   const save = (o) => ({ prestige: 0, blood: 0, total: 0, stats: {}, ...o });
   it('moves an old level to what its snow is worth now, with the blood, once', () => {

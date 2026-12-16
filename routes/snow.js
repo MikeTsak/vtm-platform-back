@@ -26,6 +26,7 @@ const poker = require('../services/snowPoker');
 const bjm = require('../services/snowBlackjack');
 const roulette = require('../services/snowRoulette');
 const carols = require('../services/snowCarols');
+const gateRules = require('../services/snowGate');
 const crypto = require('crypto');
 
 // SNOW_CACHE_MS (read per call) overrides the short per-process caches below; tests set 0.
@@ -134,6 +135,47 @@ module.exports = async function (fastify, opts) {
       return g && g.id && g.target > 0 ? g : null;
     } catch { return null; }
   }
+  // The Helpers' strike (snow_strike, see services/snowGame.js): cached a few seconds like the live
+  // event, with the union's size (characters that paid dues / characters playing). The pay share is
+  // read from it on every settle, so it must be resolved before withRow takes its connection.
+  // ponytail: the share is live, not frozen at from_ms; a character that stops being active mid-strike moves it a hair.
+  let strikeCache = { at: 0, v: null };
+  async function strikeNow() {
+    if (Date.now() - strikeCache.at < cacheMs(5000)) return strikeCache.v;
+    const st = game.parseStrike(await getSetting('snow_strike', ''));
+    let v = null;
+    if (st) {
+      const season = game.seasonKey();
+      const [[{ players }]] = await pool.query(
+        `SELECT COUNT(*) AS players FROM snow_game g JOIN ${game.CHARS_SQL} c ON c.id = g.character_id
+          WHERE g.season = ? AND g.last_golden_at IS NOT NULL AND ${game.activeSql()}`, [season]);
+      const [[{ members }]] = await pool.query(
+        `SELECT COUNT(DISTINCT e.character_id) AS members FROM snow_events e JOIN ${game.CHARS_SQL} c ON c.id = e.character_id
+          WHERE e.season = ? AND e.kind = 'dues' AND e.ref = ? AND ${game.activeSql()}`, [season, st.id]);
+      const share = Number(players) > 0 ? Number(members) / Number(players) : 0;
+      v = { ...st, players: Number(players), members: Number(members), share, pay: game.strikePay(share) };
+    }
+    strikeCache = { at: Date.now(), v };
+    return v;
+  }
+  // What a player sees of the strike: nothing before the union opens, and nothing once it is over
+  // for anyone with no refund to take.
+  function strikeView(s, now) {
+    const k = s.strike;
+    if (!k || now < k.open_ms) return null;
+    const joined = s.stats.strike_dues === k.id;
+    const claimed = s.stats.strike_claimed === k.id;
+    const phase = now < k.from_ms ? 'open' : now < k.until_ms ? 'on' : 'over';
+    if (phase === 'over' && (!joined || claimed)) return null;
+    const paid = joined ? Number(s.stats.strike_paid) || 0 : 0;
+    return {
+      phase, open_ms: k.open_ms, from_ms: k.from_ms, until_ms: k.until_ms,
+      members: k.members, players: k.players, share: k.share, pay: k.pay, tiers: game.STRIKE_TIERS,
+      dues_pct: game.STRIKE_DUES_SHARE, dues: Math.floor(s.balance * game.STRIKE_DUES_SHARE), dues_min: game.STRIKE_DUES_MIN,
+      joined, paid, claimed, refund: joined ? game.strikeRefund(paid, k.share) : 0,
+    };
+  }
+
   // Snow cleared by active players since the goal started (by the hour, so the
   // goal's first hour counts whole), up to its deadline.
   async function goalProgress(g, season) {
@@ -151,6 +193,7 @@ module.exports = async function (fastify, opts) {
   const utc = (ms) => new Date(ms).toISOString().slice(0, 23).replace('T', ' ');
   async function withRow(ids, act, opts = {}) {
     const live = await liveNow(); // before the connection: never await the pool while holding one
+    const strike = await strikeNow();
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
@@ -173,7 +216,7 @@ module.exports = async function (fastify, opts) {
         beast_until_ms: num(r.beast_until_ms), halt_until_ms: num(r.halt_until_ms),
         tick_ms: num(r.tick_ms), click_ms: num(r.click_ms),
         buff: r.buff, buff_until_ms: num(r.buff_until_ms), unlocked: !!r.unlocked,
-        since_golden: num(r.since_golden), golden_now: false, live,
+        since_golden: num(r.since_golden), golden_now: false, live, strike,
       };
       const events = [];
       s.log = (kind, ref = null, amount = null) => events.push([kind, ref == null ? null : String(ref).slice(0, 32), amount]);
@@ -182,7 +225,7 @@ module.exports = async function (fastify, opts) {
       s.casino_net = 0; // what the casino moved total by: kept out of snow_activity (city goal, stats)
       const before = { total: s.total, clicks: game.stat(s, 'clicks'), play: game.stat(s, 'play_s') };
       // Helpers only work once the game is unlocked.
-      const made = s.unlocked ? game.produced(s, now, live) : { secs: 0, amount: 0 };
+      const made = s.unlocked ? game.produced(s, now, live, strike) : { secs: 0, amount: 0 };
       s.balance += made.amount;
       s.total += made.amount;
       if (s.unlocked) { s.tick_ms = now; game.noteNight(s, now); game.notePlay(s, now); }
@@ -277,8 +320,10 @@ module.exports = async function (fastify, opts) {
       balance: s.balance,
       total: s.total,
       tool: s.tool,
-      per_sec: game.perSec(s) * game.factorAt(s, now, game.eventDay(now) ? now : null, s.live),
+      per_sec: game.perSec(s) * game.factorAt(s, now, game.eventDay(now) ? now : null, s.live, s.strike),
       live: liveOut(s.live, now),
+      strike: strikeView(s, now),
+      gate: s.strike && now >= s.strike.open_ms && now < s.strike.until_ms ? { open: true } : undefined, // the Πύλη tab
       per_click: game.perClick(s, now),
       mult: game.mult(s),
       buff: buff ? { kind: buff, name: game.BUFFS[buff].name, left_ms: s.buff_until_ms - now } : null,
@@ -1205,6 +1250,79 @@ module.exports = async function (fastify, opts) {
     return send(reply, req.snow, res, res.out?.run ? { run: res.out.run } : res.out?.result ? { result: res.out.result } : {});
   });
 
+  // ── Η Πύλη του Ηλυσίου (services/snowGate.js) ──
+  // Open from the day the union opens until the strike ends: 404 on any other day.
+  const gateOpen = (strike, now) => !!strike && now >= strike.open_ms && now < strike.until_ms;
+  fastify.get('/api/snow/gate', pre, async (req, reply) => {
+    const k = await strikeNow();
+    if (!gateOpen(k, Date.now())) return reply.code(404).send({ error: 'Not found.' });
+    const [[[row]], [board]] = await Promise.all([
+      pool.query('SELECT stats FROM snow_game WHERE season = ? AND character_id = ?', [req.snow.season, req.snow.charId]),
+      pool.query(
+        `SELECT e.character_id, c.name, MAX(e.amount) AS best FROM snow_events e JOIN ${game.CHARS_SQL} c ON c.id = e.character_id
+          WHERE e.season = ? AND e.kind = 'gate_score' AND e.at_utc >= ? AND ${game.activeSql()}
+          GROUP BY e.character_id, c.name ORDER BY best DESC, e.character_id LIMIT 15`,
+        [req.snow.season, utc(k.open_ms)]
+      ),
+    ]);
+    return {
+      tiers: gateRules.TIERS, min_stake: gateRules.MIN_STAKE, mult: gateRules.MULT,
+      best: Number(game.parseStats(row?.stats).gate_best) || 0,
+      board: board.map((b, i) => ({ rank: i + 1, name: b.name, best: Number(b.best), me: b.character_id === req.snow.charId })),
+    };
+  });
+
+  // { action: 'start', tier } -> the stake leaves your balance, you get the queue (cards and ledger, never which are forged);
+  // { action: 'finish', run, decisions } -> the stake is settled. A round that is never finished is a lost stake.
+  fastify.post('/api/snow/gate', pre, async (req, reply) => {
+    const b = req.body || {};
+    if (b.action !== 'start' && b.action !== 'finish') return reply.code(400).send({ error: 'Unknown action.' });
+    const res = await withRow(req.snow, (s, now) => {
+      if (!s.unlocked) return LOCKED;
+      const fail = (code, error) => ({ fail: { code, error } });
+      // like the casino: the stake already left the balance; the payout comes back and the net moves the total (never below 0), kept out of snow_activity
+      const settle = (run, pay, detail) => {
+        s.balance += pay;
+        const t0 = s.total;
+        s.total = Math.max(0, s.total + pay - run.stake);
+        s.casino_net += s.total - t0;
+        s.stats.gate_net = (Number(s.stats.gate_net) || 0) + pay - run.stake;
+        s.log('gate', run.tier, pay - run.stake);
+        s.bets.push(['gate', run.stake, pay, { tier: run.tier, ...detail }]);
+      };
+      if (b.action === 'start') {
+        if (!gateOpen(s.strike, now)) return fail(404, 'Not found.');
+        const tier = gateRules.TIERS[Number(b.tier)];
+        if (!tier) return fail(400, 'Pick a stake.');
+        if (s.stats.gate_run) { settle(s.stats.gate_run, 0, { left: true }); delete s.stats.gate_run; } // never finished: lost
+        const hour = new Date(now).toISOString().slice(0, 13);
+        const h = s.stats.gate_hour?.h === hour ? s.stats.gate_hour : { h: hour, n: 0 };
+        if (h.n >= gateRules.ROUNDS_PER_HOUR) return fail(429, 'Ο θυρωρός χρειάζεται ένα διάλειμμα. Ξαναδοκίμασε σε λίγο.');
+        const stake = Math.floor(s.balance * tier.share);
+        if (stake < gateRules.MIN_STAKE) return fail(409, `Το ποντάρισμα είναι τουλάχιστον ${gateRules.MIN_STAKE} χιόνι. Διάλεξε μεγαλύτερο ή μάζεψε κι άλλο.`);
+        s.balance -= stake;
+        s.stats.gate_hour = { h: hour, n: h.n + 1 };
+        const run = { id: crypto.randomBytes(6).toString('hex'), tier: tier.id, stake, seed: crypto.randomInt(2 ** 31), at: now };
+        s.stats.gate_run = run;
+        return { run: { id: run.id, stake, tier: tier.id, ...gateRules.publicRound(gateRules.build(tier.id, run.seed)) } };
+      }
+      const run = s.stats.gate_run;
+      if (!run || run.id !== b.run) return fail(409, 'Αυτός ο γύρος τελείωσε.');
+      delete s.stats.gate_run;
+      const elapsed = now - run.at;
+      const expired = elapsed > gateRules.RUN_MAX_MS;
+      const round = gateRules.build(run.tier, run.seed);
+      const j = gateRules.judge(round, expired ? [] : b.decisions, elapsed);
+      const pay = gateRules.payout(run.stake, j.mistakes, run.tier);
+      settle(run, pay, { mistakes: j.mistakes, total: j.total, ...(expired ? { expired: true } : {}) });
+      game.bump(s, 'gate_rounds');
+      if (j.correct > 0) s.log('gate_score', run.tier, j.correct); // the strike's board: cards read right
+      s.stats.gate_best = Math.max(Number(s.stats.gate_best) || 0, j.correct);
+      return { result: { ...j, tier: run.tier, stake: run.stake, payout: pay, net: pay - run.stake, best: s.stats.gate_best } };
+    });
+    return send(reply, req.snow, res, res.out?.run ? { run: res.out.run } : res.out?.result ? { result: res.out.result } : {});
+  });
+
   // Keep my name out of the news bar's made-up gossip (real moments and the
   // board still show it). In withRow: a separate UPDATE of stats would be
   // overwritten by the next click flush.
@@ -1231,6 +1349,23 @@ module.exports = async function (fastify, opts) {
         ? "Ο Mike έχει γενέθλια και το Mike's Casino άνοιξε στην Πάρνηθα! Μόνο απόψε. Η μπάνκα κερδίζει πάντα. Σχεδόν."
         : "Mike's Casino άνοιξε στην Πάρνηθα! Μόνο απόψε. Η μπάνκα κερδίζει πάντα. Σχεδόν.",
       'Έκτακτο: χιονισμένοι Kindred ανεβαίνουν στην Πάρνηθα. Λένε ότι ο Handro Giovanni μοιράζει blackjack και δεν χαμογελάει ποτέ.', ...feed.lines];
+    }
+    const k = await strikeNow();
+    if (k && Date.now() >= k.open_ms && Date.now() < k.until_ms + 3600e3) {
+      const pct = (x) => `${Math.round(x * 100)}%`;
+      const when = new Intl.DateTimeFormat('el-GR', { weekday: 'long', hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Athens' }).format(new Date(k.from_ms));
+      feed.lines = Date.now() < k.from_ms ? [
+        `Απεργία των Helpers: ${when}! Ζητούν αύξηση, ζεστό καφέ και να πάνε στο περίφημο Ηλύσιο του Κίωνα Φραγκαή. Το Σωματείο γράφει μέλη, και όσο περισσότερα είναι, τόσο καλύτερα πληρώνεται η απεργία.`,
+        'Η Πύλη του Ηλυσίου ανοίγει: κάποιοι απεργοσπάστες έφτιαξαν πλαστές κάρτες μέλους. Έλεγξε τα χαρτιά τους με το μητρώο του Σωματείου και ποντάρισε ό,τι τολμάς: όσο μεγαλύτερο το ποντάρισμα, τόσο μεγαλύτερο το κέρδος.',
+        'Φήμες λένε ότι στο Ηλύσιο του Κίωνα Φραγκαή θα πάει και η Γαριφαλιά Καληφώνη. Όχι η Κασσιφώνη. Άλλη Καληφώνη, άλλος άνθρωπος, και όποιος τις μπερδέψει θα το μάθει.',
+        `Σωματείο Helpers: ${k.members} μέλη από ${k.players} παίκτες (${pct(k.share)}). Στο 25% η απεργία πληρώνει ${pct(game.STRIKE_TIERS[0].pay)}, στο 50% ${pct(game.STRIKE_TIERS[1].pay)}, στο 75% ${pct(game.STRIKE_TIERS[2].pay)}.`,
+        ...feed.lines,
+      ] : Date.now() < k.until_ms ? [
+        `ΑΠΕΡΓΙΑ! Οι Helpers κατέβηκαν στο Ηλύσιο του Κίωνα Φραγκαή και δεν δουλεύει κανείς. Αποζημίωση απεργίας: ${pct(k.pay)} της παραγωγής. Κλικ και κάλαντα δουλεύουν κανονικά.`,
+        'Στην Πύλη του Ηλυσίου η ουρά μεγαλώνει. Ο θυρωρός που αφήνει απεργοσπάστη να μπει πληρώνει. Ο θυρωρός που διώχνει μέλος του Σωματείου, επίσης.',
+        'Έκτακτο από την Ομοσπονδία Helpers: «Το χιόνι θα το μαζέψει όποιος έχει μπράτσα.» Στο Ηλύσιο σερβίρεται ήδη το πρώτο κρασί.',
+        ...feed.lines,
+      ] : ['Η απεργία των Helpers τελείωσε και οι Helpers γύρισαν στις δουλειές τους. Το Σωματείο μοιράζει το ταμείο στα μέλη του.', ...feed.lines];
     }
     if (!g) return { ...feed, goal: null };
     const [progress, [[row]]] = await Promise.all([
@@ -1259,11 +1394,64 @@ module.exports = async function (fastify, opts) {
     return send(reply, req.snow, res, res.out ? { reward: res.out.reward } : {});
   });
 
+  // The Helpers' strike: join the union while it is open (dues = a share of your snow, kept until the
+  // strike is over), then take the dues back plus the union's share once it has ended. Balance only,
+  // like gifts: never the board total.
+  fastify.post('/api/snow/strike/join', pre, async (req, reply) => {
+    if (req.snow.practice || req.snow.admin) return reply.code(403).send({ error: 'Storyteller snow stays with the Storytellers.' });
+    const res = await withRow(req.snow, (s, now) => {
+      if (!s.unlocked) return LOCKED;
+      const k = s.strike;
+      if (!k || now < k.open_ms || now >= k.from_ms) return { fail: { code: 409, error: 'The union is not taking members now.' } };
+      if (s.stats.strike_dues === k.id) return { fail: { code: 409, error: 'You are already a member.' } };
+      const dues = Math.floor(s.balance * game.STRIKE_DUES_SHARE);
+      if (dues < game.STRIKE_DUES_MIN) return { fail: { code: 409, error: `Dues are ${Math.round(game.STRIKE_DUES_SHARE * 100)}% of your snow, at least ${game.STRIKE_DUES_MIN}.` } };
+      s.balance -= dues;
+      s.stats.strike_dues = k.id;
+      s.stats.strike_paid = dues;
+      s.log('dues', k.id, dues);
+      return {};
+    });
+    strikeCache.at = 0;
+    return send(reply, req.snow, res);
+  });
+  fastify.post('/api/snow/strike/claim', pre, async (req, reply) => {
+    const res = await withRow(req.snow, (s, now) => {
+      const k = s.strike;
+      if (!k || now < k.until_ms) return { fail: { code: 409, error: 'The strike is not over yet.' } };
+      if (s.stats.strike_dues !== k.id) return { fail: { code: 409, error: 'You did not join the union.' } };
+      if (s.stats.strike_claimed === k.id) return { fail: { code: 409, error: 'You already took it.' } };
+      const amount = game.strikeRefund(Number(s.stats.strike_paid) || 0, k.share);
+      s.balance += amount;
+      s.stats.strike_claimed = k.id;
+      s.log('strike', k.id, amount);
+      return { reward: amount };
+    });
+    return send(reply, req.snow, res, res.out ? { reward: res.out.reward } : {});
+  });
+
+  // Admin > Snow: set/clear the strike (times in ms; keeps its id, and so its members, when only the times change).
+  fastify.post('/api/admin/snow/strike', adminOnly, async (req, reply) => {
+    const b = req.body || {};
+    if (b.clear === true) { await setSetting('snow_strike', ''); strikeCache.at = 0; return { strike: null }; }
+    const times = { open_ms: b.open_ms, from_ms: b.from_ms, until_ms: b.until_ms };
+    if (!Object.values(times).every(Number.isInteger) || !(times.open_ms < times.from_ms && times.from_ms < times.until_ms)) {
+      return reply.code(400).send({ error: 'Times must run in order: union opens, strike starts, strike ends.' });
+    }
+    if (times.until_ms - times.from_ms > 48 * 3600e3) return reply.code(400).send({ error: 'A strike lasts at most 48 hours.' });
+    if (times.until_ms > game.seasonEnd(game.seasonKey()).getTime()) return reply.code(400).send({ error: 'The strike must end before the season does.' });
+    const old = game.parseStrike(await getSetting('snow_strike', ''));
+    await setSetting('snow_strike', JSON.stringify({ id: old?.id || `strike-${Date.now()}`, ...times }));
+    strikeCache.at = 0;
+    return { strike: await strikeNow() };
+  });
+
   // Admin > Snow: start/stop a live event, set/clear the city goal.
   fastify.get('/api/admin/snow/live', adminOnly, async () => {
     const now = Date.now();
-    const [live, g] = await Promise.all([liveNow(), goalNow()]);
+    const [live, g, strike] = await Promise.all([liveNow(), goalNow(), strikeNow()]);
     return {
+      strike,
       events: Object.entries(game.LIVE).map(([kind, x]) => ({ kind, ...x })),
       max_min: game.LIVE_MAX_MIN,
       live: liveOut(live, now),

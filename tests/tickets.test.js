@@ -3,7 +3,7 @@
 const { setupTestDatabase, teardownTestDatabase, truncateAll } = require('./setup/testDb');
 const { buildTestApp } = require('./setup/testApp');
 const { registerUser } = require('./setup/helpers');
-const { googleCalendarUrl, createOrder } = require('../services/tickets');
+const { googleCalendarUrl, createOrder, ensureDraft, plainTitle, icsEvent } = require('../services/tickets');
 
 let pool, app, admin, teId, typeId;
 const json = (res) => JSON.parse(res.body);
@@ -29,7 +29,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await pool.query('DELETE FROM ticket_orders'); // orders keep an event from being deleted
-  await pool.query('DELETE FROM events WHERE title = ?', ['Test Gathering']); // cascades to the rest
+  await pool.query("DELETE FROM events WHERE title IN ('Test Gathering', 'Old Night', 'Next Night')"); // cascades to the rest
   await app.close();
   await teardownTestDatabase();
 });
@@ -110,4 +110,113 @@ test('door check-in accepts a ticket once', async () => {
 test('google calendar link uses Athens time', () => {
   const url = googleCalendarUrl({ title: 'X', start: '2026-06-01T16:00:00Z' });
   expect(url).toContain('dates=20260601T190000%2F20260601T230000');
+});
+
+test('titles lose their calendar emoji', () => {
+  expect(plainTitle('🏙️ Modern Day Event IV')).toBe('Modern Day Event IV');
+  expect(plainTitle('⚜️ Grand Event (Day 1)')).toBe('Grand Event (Day 1)');
+});
+
+test('the invitation is read only by an invited player; the barred never learn where', async () => {
+  const [[te]] = await pool.query('SELECT event_id FROM ticket_events WHERE id = ?', [teId]);
+  const inv = (cookie) => app.inject({ method: 'GET', url: `/api/tickets/events/${teId}/invitation`, headers: cookie ? { cookie } : {} });
+  expect((await inv()).statusCode).toBe(401);
+  await pool.query(`INSERT INTO elysium_invitations (event_id, name, location, body, design, barred, published_at)
+    VALUES (?, 'A Night', 'Secret Hall', 'Come.', '{}', '[]', NOW())`, [te.event_id]);
+  const [c] = await pool.query("INSERT INTO characters (user_id, name, clan, sheet) VALUES (?, 'Lady Test', 'Toreador', '{}')", [admin.user.id]);
+  const ok = json(await inv(admin.cookie));
+  expect(ok).toMatchObject({ status: 'invited', character: { name: 'Lady Test', clan: 'Toreador' } });
+  expect(ok.invitation.location).toBe('Secret Hall');
+  await pool.query('UPDATE elysium_invitations SET barred = ? WHERE event_id = ?', [JSON.stringify([c.insertId]), te.event_id]);
+  const barred = json(await inv(admin.cookie));
+  expect(barred.status).toBe('barred');
+  expect(barred.invitation).toBeNull();
+  await pool.query('DELETE FROM elysium_invitations WHERE event_id = ?', [te.event_id]);
+  await pool.query('DELETE FROM characters WHERE id = ?', [c.insertId]);
+});
+
+test('played nights show in the archive with their partner', async () => {
+  const [ev] = await pool.query("INSERT INTO events (title, date) VALUES ('Old Night', NOW() - INTERVAL 30 DAY)");
+  const mk = await app.inject({ method: 'POST', url: '/api/admin/tickets/events', headers: { cookie: admin.cookie },
+    payload: { event_id: ev.insertId, published: true, partner: 'Cerebral Productions', attendance: 42 } });
+  expect(mk.statusCode).toBe(200);
+  const arch = json(await app.inject({ method: 'GET', url: '/api/tickets/archive' })).events;
+  expect(arch.find((x) => x.title === 'Old Night')).toMatchObject({ partner: 'Cerebral Productions' });
+  expect(arch[0].attendance).toBeUndefined(); // head counts stay in the admin view
+});
+
+test('a new Calendar night gets an unpublished draft copied from the last ticketed one', async () => {
+  const [ev] = await pool.query("INSERT INTO events (title, date) VALUES ('Next Night', NOW() + INTERVAL 40 DAY)");
+  const id = await ensureDraft(pool, ev.insertId);
+  const [[d]] = await pool.query('SELECT * FROM ticket_events WHERE id = ?', [id]);
+  expect(d).toMatchObject({ published: 0, location: 'Athens' });
+  const [types] = await pool.query('SELECT name, price_cents FROM ticket_types WHERE ticket_event_id = ?', [id]);
+  expect(types.length).toBeGreaterThan(0);
+  expect(await ensureDraft(pool, ev.insertId)).toBeFalsy(); // only once
+});
+
+test('admin: map link must be https, test email goes out, ledger lists orders', async () => {
+  const bad = await app.inject({ method: 'PATCH', url: `/api/admin/tickets/events/${teId}`, headers: { cookie: admin.cookie }, payload: { location_url: 'javascript:alert(1)' } });
+  expect(bad.statusCode).toBe(400);
+  const t = await app.inject({ method: 'POST', url: '/api/admin/tickets/test-email', headers: { cookie: admin.cookie }, payload: { to: 'someone@example.test' } });
+  expect(t.statusCode).toBe(200);
+  expect(app.testTicketTestEmails).toContain('someone@example.test');
+  const led = json(await app.inject({ method: 'GET', url: '/api/admin/tickets/orders?status=paid', headers: { cookie: admin.cookie } })).orders;
+  expect(led.length).toBeGreaterThan(0);
+  expect(led.every((o) => o.status === 'paid')).toBe(true);
+});
+
+test('attendance: old characters are listed too, after the active ones; present / absent / cleared', async () => {
+  const [ev] = await pool.query("INSERT INTO events (title, date) VALUES ('Old Night', NOW() - INTERVAL 60 DAY)");
+  const other = await registerUser(app, { displayName: 'Second' }); // one character per user
+  const mk = async (uid, name, dead = 0) => (await pool.query("INSERT INTO characters (user_id, name, clan, sheet, is_deceased) VALUES (?, ?, 'Ventrue', '{}', ?)", [uid, name, dead]))[0].insertId;
+  const live = await mk(admin.user.id, 'Alive One'); const dead = await mk(other.user.id, 'Dead One', 1);
+  const url = `/api/admin/tickets/attendance/${ev.insertId}`;
+  const get = async () => json(await app.inject({ method: 'GET', url, headers: { cookie: admin.cookie } })).characters;
+  const put = (payload) => app.inject({ method: 'PUT', url, headers: { cookie: admin.cookie }, payload });
+
+  let list = await get();
+  expect(list.map((c) => c.name)).toContain('Alive One');
+  expect(list.find((c) => c.name === 'Dead One').status).toBe('deceased'); // was there earlier in the season
+  expect(list.find((c) => c.name === 'Alive One').status).toBe('active');
+  expect(list.findIndex((c) => c.name === 'Alive One')).toBeLessThan(list.findIndex((c) => c.name === 'Dead One'));
+  expect(list.find((c) => c.id === live).present).toBeNull();
+  expect((await put({ character_id: live, present: true })).statusCode).toBe(200);
+  expect((await get()).find((c) => c.id === live).present).toBe(true);
+  await put({ ids: [live], present: false });
+  expect((await get()).find((c) => c.id === live).present).toBe(false);
+  await put({ ids: [live], present: null });
+  expect((await get()).find((c) => c.id === live).present).toBeNull();
+  expect((await put({ character_id: live, present: 'yes' })).statusCode).toBe(400);
+  expect((await app.inject({ method: 'PUT', url, payload: { character_id: live, present: true } })).statusCode).toBe(401);
+  await pool.query('DELETE FROM characters WHERE id IN (?)', [[live, dead]]);
+});
+
+test('calendar file: valid iCalendar, escaped text, folded lines, public download', async () => {
+  const ics = icsEvent({ uid: 'x', title: 'Night, with; commas', start: '2026-12-19T16:00:00Z', location: 'MICRAASIA', description: 'a'.repeat(200) });
+  expect(ics).toContain('BEGIN:VCALENDAR');
+  expect(ics).toContain('DTSTART:20261219T160000Z');
+  expect(ics).toContain('DTEND:20261219T200000Z'); // 4 h default
+  expect(ics).toContain('SUMMARY:Night\\, with\\; commas');
+  expect(ics.split('\r\n').every((l) => Buffer.byteLength(l) <= 75)).toBe(true);
+  const res = await app.inject({ method: 'GET', url: `/api/tickets/events/${teId}/calendar.ics` });
+  expect(res.statusCode).toBe(200);
+  expect(res.headers['content-type']).toContain('text/calendar');
+  expect(res.body).toContain('SUMMARY:Test Gathering');
+  expect((await app.inject({ method: 'GET', url: '/api/tickets/events/999999/calendar.ics' })).statusCode).toBe(404);
+});
+
+test('the mock payment provider works only outside production', async () => {
+  const viva = require('../services/viva');
+  const keep = { m: process.env.VIVA_MOCK, e: process.env.NODE_ENV };
+  try {
+    process.env.VIVA_MOCK = '1'; process.env.NODE_ENV = 'test';
+    expect(viva.configured()).toBe(true);
+    const code = await viva.createPaymentOrder({ amountCents: 2000 });
+    expect(viva.checkoutUrl(code)).toContain(`MOCK-${code}`);
+    expect(await viva.getTransaction(`MOCK-${code}`)).toMatchObject({ statusId: 'F', orderCode: code, amount: 20 });
+    expect((await viva.getTransaction('MOCK-nope')).statusId).toBe('E');
+    process.env.NODE_ENV = 'production'; // the flag alone must never fake a payment on the real server
+    expect(viva.mock()).toBe(false);
+  } finally { process.env.VIVA_MOCK = keep.m; process.env.NODE_ENV = keep.e; if (keep.m === undefined) delete process.env.VIVA_MOCK; }
 });

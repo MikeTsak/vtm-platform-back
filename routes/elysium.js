@@ -20,11 +20,8 @@ const DESIGN_IMAGES = ['cardImage', 'bannerImage'];
 
 const athensDay = (d) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Athens' }).format(new Date(d));
 
-const parseJson = (raw, fallback) => {
-  if (raw == null) return fallback;
-  if (typeof raw === 'object') return raw;
-  try { return JSON.parse(raw); } catch { return fallback; }
-};
+const elysiumGuest = require('../services/elysiumGuest');
+const { parseJson } = elysiumGuest;
 
 // Only short slugs and plain https image URLs: these end up in CSS url().
 function cleanDesign(input) {
@@ -55,11 +52,7 @@ module.exports = async function (fastify, opts) {
     return rows.find(e => stillToday ? athensDay(e.date) >= today : athensDay(e.date) > today) || null;
   }
 
-  async function loadInvitation(eventId) {
-    const [[row]] = await pool.query('SELECT * FROM elysium_invitations WHERE event_id = ?', [eventId]);
-    if (!row) return null;
-    return { ...row, design: parseJson(row.design, {}), barred: parseJson(row.barred, []) };
-  }
+  const loadInvitation = (eventId) => elysiumGuest.loadInvitation(pool, eventId);
 
   // A fresh cycle starts from the previous invitation's words and design (not its guest list).
   async function draftFor(eventId) {
@@ -81,17 +74,8 @@ module.exports = async function (fastify, opts) {
     };
   }
 
-  // What this user is shown for an event: their character, and whether they are invited.
-  async function guestView(eventId, userId) {
-    const inv = await loadInvitation(eventId);
-    const [[character]] = await pool.query(
-      'SELECT id, name, clan, is_bloodhunted FROM characters WHERE user_id = ? ORDER BY (COALESCE(is_ex, 0) + COALESCE(is_deceased, 0)) ASC, id ASC LIMIT 1',
-      [userId]
-    );
-    const published = !!inv?.published_at;
-    const barred = !!character && (!!character.is_bloodhunted || (inv?.barred || []).includes(character.id));
-    return { inv, character, status: !published ? 'pending' : barred ? 'barred' : 'invited' };
-  }
+  // What this user is shown for an event: their character, and whether they are invited (shared with the ticket shop).
+  const guestView = (eventId, userId) => elysiumGuest.guestView(pool, eventId, userId);
 
   // "Send again" pops the invitation up for everyone without erasing who read it
   // before: a read only counts if the version it saw is the re-send or newer.

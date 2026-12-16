@@ -216,7 +216,7 @@ async function buildSnowStats(pool, now = new Date(), opts = {}) {
   return { season, season_ends: ends.toISOString(), period_label: `Season ${season} · ${DAY.format(new Date())}`, players: players.length, sections };
 }
 
-const GAME_NAME = { blackjack: 'Blackjack', roulette: 'Roulette', wheel: 'The Wheel', poker: 'Poker', rouse: 'Rouse' };
+const GAME_NAME = { blackjack: 'Blackjack', roulette: 'Roulette', wheel: 'The Wheel', poker: 'Poker', rouse: 'Rouse', gate: 'Η Πύλη του Ηλυσίου' };
 const gameName = (g) => (g.startsWith('slots') ? 'Slots' : GAME_NAME[g] || g);
 
 async function casinoCards(pool, season, byId, award) {

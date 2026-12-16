@@ -20,7 +20,14 @@ const env = () => (String(process.env.VIVA_ENV || '').toLowerCase() === 'live' ?
 const hosts = () => HOSTS[env()];
 const TIMEOUT = 15000;
 
+// Local testing without a card: VIVA_MOCK=1 (never honoured in production). The "payment page" is the shop's own
+// /return URL carrying a fake transaction id, and getTransaction() vouches for it. Everything else (holds,
+// confirmation, tickets, email) runs the real code.
+const MOCK = () => process.env.VIVA_MOCK === '1' && String(process.env.NODE_ENV || '').toLowerCase() !== 'production';
+const mockOrders = new Map(); // orderCode -> amount in cents
+
 function configured() {
+  if (MOCK()) return true;
   return !!(process.env.VIVA_CLIENT_ID && process.env.VIVA_CLIENT_SECRET && process.env.VIVA_SOURCE_CODE);
 }
 
@@ -40,6 +47,7 @@ const authed = async () => ({ headers: { Authorization: `Bearer ${await getToken
 
 // -> orderCode (string; 16 digits, kept as a string so it never loses precision)
 async function createPaymentOrder({ amountCents, email, fullName, phone, lang, customerTrns, merchantTrns }) {
+  if (MOCK()) { const code = String(Date.now()) + String(Math.floor(Math.random() * 1000)).padStart(3, '0'); mockOrders.set(code, amountCents); return code; }
   const { data } = await axios.post(`${hosts().api}/checkout/v2/orders`, {
     amount: amountCents,
     customerTrns,
@@ -52,10 +60,17 @@ async function createPaymentOrder({ amountCents, email, fullName, phone, lang, c
   return String(data.orderCode);
 }
 
-const checkoutUrl = (orderCode) => `${hosts().web}/web/checkout?ref=${encodeURIComponent(orderCode)}`;
+const checkoutUrl = (orderCode) => MOCK()
+  ? `${(process.env.TICKETS_DEV_URL || 'http://localhost:3003').replace(/\/$/, '')}/return?t=MOCK-${orderCode}&s=${orderCode}`
+  : `${hosts().web}/web/checkout?ref=${encodeURIComponent(orderCode)}`;
 
 // The transaction as Viva itself reports it: { statusId, orderCode, amount (euros), ... }
 async function getTransaction(transactionId) {
+  if (MOCK() && String(transactionId).startsWith('MOCK-')) {
+    const code = String(transactionId).slice(5);
+    if (!mockOrders.has(code)) return { statusId: 'E' };
+    return { statusId: 'F', orderCode: code, amount: mockOrders.get(code) / 100 };
+  }
   const { data } = await axios.get(`${hosts().api}/checkout/v2/transactions/${encodeURIComponent(transactionId)}`, await authed());
   return data;
 }
@@ -73,4 +88,4 @@ async function getWebhookKey() {
   return keyCache.key;
 }
 
-module.exports = { configured, createPaymentOrder, checkoutUrl, getTransaction, getWebhookKey, env };
+module.exports = { mock: MOCK, configured, createPaymentOrder, checkoutUrl, getTransaction, getWebhookKey, env };

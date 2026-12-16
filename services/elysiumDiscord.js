@@ -116,11 +116,19 @@ async function sendElysiumInvitationToDiscord({ event, invitation, renderedCardB
   if (invitation.signature) {
     fields.push({ name: lang === 'el' ? 'Keeper' : 'Signature', value: invitation.signature, inline: true });
   }
+  // The night's ticket page, when one is on sale (routes/tickets.js): the invitation is the fiction, the ticket the seat.
+  let ticketUrl = null;
+  try {
+    const [[te]] = await db.query('SELECT id FROM ticket_events WHERE event_id = ? AND published = 1', [event.id || invitation.event_id]);
+    if (te) ticketUrl = `${(process.env.TICKETS_BASE_URL || 'https://tickets.attlarp.gr').replace(/\/$/, '')}/event/${te.id}`;
+  } catch { /* the shop's tables are optional here: no link, same broadcast */ }
+  if (ticketUrl) fields.push({ name: lang === 'el' ? 'Εισιτήρια' : 'Tickets', value: `[tickets.attlarp.gr](${ticketUrl})`, inline: false });
 
   const payload = {
     content: headline,
     embeds: [{
       title: `🏛️ ${title}`,
+      ...(ticketUrl ? { url: ticketUrl } : {}),
       description: cleanGenericBody(invitation.body),
       color: 0x8a1826,
       fields,
