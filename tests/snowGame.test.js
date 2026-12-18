@@ -108,6 +108,34 @@ describe('snow game rules', () => {
     expect(g.checkAchievements(a, noon)).toEqual(['snow_1k', 'snow_1m']);
     expect(g.checkAchievements(a, noon)).toEqual([]);
   });
+
+  it('Blood Bond perks (12-17 batch) change exactly their own rule', () => {
+    const now = 1e12;
+    const P = (perks, o = {}) => base({ helpers: { thinblood: 1 }, perks, ...o });
+    expect(g.helperPrice('ghoul', 10, P(['helper_cheap']))).toBe(Math.ceil(15 * 1.15 ** 10 * 0.9));
+    const u = g.UPGRADE_BY_ID.get('ghoul:0');
+    expect(g.upgradePrice(P(['upgrade_cheap']), u)).toBe(u.price / 2);
+    expect(g.upgradePrice(P([]), u)).toBe(u.price);
+    expect(g.startTool(P(['spade_start', 'shovel_start', 'steak_start']))).toBe(3);
+    expect(g.keepShare(P(['keep_helpers']))).toBe(0.05);
+    expect(g.keepShare(P(['keep_helpers', 'keep_helpers_2']))).toBe(0.15);
+    expect(g.rollGolden(P(['lucky_big']), 0, false, () => 0.1).amount).toBe(25 * 60);
+    expect(g.produced(P(['frenzy_10'], { tick_ms: now - 10e3, buff: 'frenzy', buff_until_ms: now + 1 }), now).amount).toBeCloseTo(100);
+    expect(g.rollHunter(P(['sheriff_luck']), () => 0.6).kind).toBe('win');
+    expect(g.rollHunter(P([]), () => 0.6).kind).toBe('loss');
+    const tame = P(['beast_tame'], { hunger: 4.9, hunger_ms: now });
+    expect(g.feedHunger(tame, 2, now)).toBe(true);
+    expect(g.halted(tame, now + 1000)).toBe(false);
+    expect(g.offlineCap(P(['idle_12h', 'idle_24h']))).toBe(24 * 3600);
+    expect(g.breachHaltSecs(P(['breach_cover']))).toBe(10);
+    // deep_blood: x1.10 per rank, multiplied; each rank costs double the last
+    const deep = g.PERK_BY_ID.get('deep_blood');
+    expect(g.perkCost(P(['deep_blood', 'deep_blood']), deep)).toBe(4000);
+    expect(g.mult(P(['deep_blood', 'deep_blood']))).toBeCloseTo(1.21);
+    expect(g.bloodBonus(P(['deep_blood'], { prestige: 1 }))).toBeCloseTo(g.PRESTIGE_BONUS);
+    // every needs points at a real perk listed before it
+    g.PERKS.forEach((x, i) => { if (x.needs) expect(g.PERKS.findIndex((y) => y.id === x.needs)).toBeLessThan(i); });
+  });
 });
 
 describe('live bar names', () => {
@@ -176,7 +204,9 @@ describe("the Helpers' strike", () => {
   });
   it('refund is the dues plus the union share of them; parseStrike refuses junk', () => {
     expect(g.strikeRefund(1000, 0.5)).toBe(1500);
-    expect(g.parseStrike('{"id":"a","open_ms":1,"from_ms":2,"until_ms":3}')).toMatchObject({ id: 'a' });
+    expect(g.parseStrike('{"id":"a","open_ms":1,"from_ms":2,"until_ms":3}')).toMatchObject({ id: 'a', close_ms: 3 }); // closes with the strike
+    expect(g.parseStrike('{"id":"a","open_ms":1,"from_ms":2,"until_ms":3,"close_ms":9}').close_ms).toBe(9);
+    expect(g.parseStrike('{"id":"a","open_ms":1,"from_ms":2,"until_ms":3,"close_ms":2}').close_ms).toBe(3); // never before the strike ends
     expect(g.parseStrike('{"id":"a","open_ms":5,"from_ms":2,"until_ms":3}')).toBeNull();
     expect(g.parseStrike('oops')).toBeNull();
   });

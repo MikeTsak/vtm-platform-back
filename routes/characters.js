@@ -1,7 +1,7 @@
 const { getSetting } = require('../utils/settings');
 const { attachFeeding } = require('../services/ghoulFeeding');
 const { checkGhoulGift } = require('../utils/ghoulBlood');
-const { withSetOnceDates, notifyNewDates, newDatesMessage, RETAINER_DATES, CHARACTER_DATES } = require('../utils/sheetDates');
+const { withSetOnceDates, notifyNewDates, newDatesMessage, validateSheetDates, RETAINER_DATES, CHARACTER_DATES } = require('../utils/sheetDates');
 const { keepTrackers, ghoulTrackers } = require('../services/ghoulTrackers');
 const { DEFAULT_DISABLED_CLANS } = require('../utils/clans');
 const { isAdmin, userOwnsCharacter } = require('../services/guards');
@@ -48,6 +48,11 @@ module.exports = async function (fastify, opts) {
       }
       // Storytellers are trusted with their own sheet as with everyone else's.
       const next = isAdmin(req.user) ? incoming : mergePlayerSheetEdit(row.sheet, incoming, row.clan);
+      const dateErr = validateSheetDates(next, 'character');
+      if (dateErr) {
+        await conn.rollback();
+        return reply.status(400).send({ error: dateErr });
+      }
       await conn.query('UPDATE characters SET sheet=? WHERE id=?', [JSON.stringify(next), row.id]);
       await conn.commit();
       if (!isAdmin(req.user)) notifyNewDates(opts, req.user.id, parseSheet(row.sheet), next, CHARACTER_DATES);
@@ -186,6 +191,11 @@ module.exports = async function (fastify, opts) {
 
       // Birth and Embrace dates chosen in the creator are set once (utils/sheetDates.js).
       const sheetObj = withSetOnceDates({}, parseSheet(sheet), CHARACTER_DATES);
+      const dateErr = validateSheetDates(sheetObj, 'character');
+      if (dateErr) {
+        await conn.rollback();
+        return reply.status(400).send({ error: dateErr });
+      }
       sheetObj.is_active = false;
       stripStorytellerGrants(sheetObj);
 
@@ -336,7 +346,11 @@ module.exports = async function (fastify, opts) {
     const fields = [], vals = [];
     if (name) { fields.push('name=?'); vals.push(name); }
     if (clan) { fields.push('clan=?'); vals.push(clan); }
-    if (sheet !== undefined) { fields.push('sheet=?'); vals.push(sheet ? JSON.stringify(sheet) : null); }
+    if (sheet !== undefined) {
+      const dateErr = sheet ? validateSheetDates(parseSheet(sheet), 'character') : null;
+      if (dateErr) return reply.status(400).send({ error: dateErr });
+      fields.push('sheet=?'); vals.push(sheet ? JSON.stringify(sheet) : null);
+    }
 
     if (!fields.length) {
       return reply.status(400).send({ error: 'Nothing to update' });
@@ -657,6 +671,10 @@ module.exports = async function (fastify, opts) {
 
       // A re-roll starts over, life dates included: set once from here.
       const sheetObj = withSetOnceDates({}, parseSheet(sheet), CHARACTER_DATES);
+      const dateErr = validateSheetDates(sheetObj, 'character');
+      if (dateErr) {
+        return reply.status(400).send({ error: dateErr });
+      }
       sheetObj.is_active = false;
       stripStorytellerGrants(sheetObj); // one re-roll per grant
 

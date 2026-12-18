@@ -1,7 +1,12 @@
+const { validateSheetDates } = require('./sheetDates');
+
 // maxDisciplines: 1 for every ghoul, except a coterie ghoul, which may carry
 // one Discipline per Tier (the extras are blood from other coterie members).
 function validateRetainerSheet(tier, sheet, isGhoul, maxDisciplines = 1) {
     if (!sheet) return "Sheet is empty.";
+
+    const dateErr = validateSheetDates(sheet, 'retainer');
+    if (dateErr) return dateErr;
 
     const attrCounts = { 4: 0, 3: 0, 2: 0, 1: 0, 0: 0 }; // Tier 4: { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0, 0: 0 }
     const skillCounts = { 4: 0, 3: 0, 2: 0, 1: 0 }; // Tier 4: { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 }

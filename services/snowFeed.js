@@ -28,16 +28,18 @@ function first(n) {
 const HELPER_NAME = new Map(game.HELPERS.map((h) => [h.id, h.name]));
 const TOOL_NAME = new Map(game.TOOLS.map((t) => [t.id, t.name]));
 const BADGE_NAME = new Map(game.ACHIEVEMENTS.map((a) => [a.id, a.name]));
+const GIFT_BADGES = new Set(['gift', 'santa']);
 const PERK_NAME = new Map(game.PERKS.map((p) => [p.id, p.name]));
 const BIG_HELPERS = new Set(['metro', 'kotes', 'kallikantzaroi', 'rumors', 'alter', 'nekropoli', 'triandria', 'grigorios', 'vasileios', 'hades', 'sanatorio', 'kassifoni', 'mages', 'therian', 'kronos', 'bloodhunt', 'sun']);
 
 function moment(e, n) {
   switch (e.kind) {
-    case 'unlock': return `${n} just found the golden snowflake. Welcome to the snow.`;
+    case 'unlock': return e.ref === 'auto' ? `${n} just joined the snow. Welcome.` : `${n} just found the golden snowflake. Welcome to the snow.`;
     case 'tool': return e.ref === 'plow' ? `${n} is now driving the Prince's Plow. Get off the road.` : `${n} upgraded to ${TOOL_NAME.get(e.ref) || 'a better tool'}.`;
     case 'helper': return `${n} just hired ${HELPER_NAME.get(e.ref)}.`;
     case 'diablerie': return `${n} committed Diablerie (level ${e.ref}). Nobody saw anything.`;
-    case 'badge': return game.SECRET_IDS.has(e.ref) ? `${n} found a secret badge.` : `${n} earned «${BADGE_NAME.get(e.ref) || e.ref}».`;
+    // badges earned by gifting would date a secret admirer's gift: never announced (a plain gift has its own line)
+    case 'badge': if (GIFT_BADGES.has(e.ref)) return null; return game.SECRET_IDS.has(e.ref) ? `${n} found a secret badge.` : `${n} earned «${BADGE_NAME.get(e.ref) || e.ref}».`;
     case 'golden': return e.ref === 'lucky' ? `${n} caught a golden flake worth ${big(e.amount)} snow.` : `${n} caught a golden flake: ${game.BUFFS[e.ref]?.name || e.ref}!`;
     case 'hunter': return e.ref === 'win' ? `${n} outran the Hunters and kept the snow.` : `The Hunters caught ${n}. Thoughts and prayers.`;
     case 'beast': return `${n} frenzied over snow. Give them some space.`;

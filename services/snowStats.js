@@ -53,7 +53,7 @@ async function buildSnowStats(pool, now = new Date(), opts = {}) {
       helperCount: Object.values(helpers).reduce((a, b) => a + b, 0),
       upgrades: game.parseList(r.upgrades).length,
       badges: game.parseList(r.achievements),
-      perks: game.parseList(r.perks).length,
+      perks: new Set(game.parseList(r.perks)).size, // a deep_blood rank is not another perk
       prestige: Number(r.prestige) || 0,
       clicks: n('clicks'), play: n('play_s'), nights: n('nights'), golden: n('golden'),
       hunterWins: n('hunter_wins'), hunterLosses: n('hunter_losses'), beasts: n('beasts'),
@@ -216,7 +216,7 @@ async function buildSnowStats(pool, now = new Date(), opts = {}) {
   return { season, season_ends: ends.toISOString(), period_label: `Season ${season} · ${DAY.format(new Date())}`, players: players.length, sections };
 }
 
-const GAME_NAME = { blackjack: 'Blackjack', roulette: 'Roulette', wheel: 'The Wheel', poker: 'Poker', rouse: 'Rouse', gate: 'Η Πύλη του Ηλυσίου' };
+const GAME_NAME = { blackjack: 'Blackjack', roulette: 'Roulette', wheel: 'The Wheel', poker: 'Poker', rouse: 'Rouse' };
 const gameName = (g) => (g.startsWith('slots') ? 'Slots' : GAME_NAME[g] || g);
 
 async function casinoCards(pool, season, byId, award) {
@@ -427,4 +427,4 @@ async function carolCards(pool, season, byId, award, doors, WHEN) {
   ]);
 }
 
-module.exports = { buildSnowStats };
+module.exports = { buildSnowStats, big };

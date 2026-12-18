@@ -112,7 +112,9 @@ const BUFFS = {
   frenzy: { name: 'Frenzy', secs: 60, prod: 7, click: 1 },
   rush: { name: 'Blood Rush', secs: 12, prod: 1, click: 50 },
 };
-const LUCKY_SECS = 15 * 60;     // Δώρο pays this much production at once
+const LUCKY_SECS = 15 * 60;     // Δώρο pays this much production at once (25 min with the lucky_big perk)
+const luckySecs = (s) => (hasPerk(s, 'lucky_big') ? 25 * 60 : LUCKY_SECS);
+const buffProd = (s, kind) => (kind === 'frenzy' && hasPerk(s, 'frenzy_10') ? 10 : BUFFS[kind]?.prod || 1);
 const LUCKY_MIN = 13;
 const STARTER_GIFT = 15;        // the very first catch: enough for a first ghoul
 
@@ -148,11 +150,34 @@ const PERKS = [
   { id: 'buff_longer', name: 'Αίμα που Βράζει', desc: 'Frenzy and Blood Rush last 25% longer.', cost: 12 },
   { id: 'idle_12h', name: 'Βαθύς Λήθαργος', desc: 'Helpers work up to 12 hours while you are away, not 8.', cost: 15 },
   { id: 'keep_helpers', name: 'Πιστοί Ghouls', desc: 'Keep 5% of every helper through Diablerie.', cost: 25 },
+  // 12-17 batch (user picked all, "big prices"). Priced on the live saves of 17 Dec: the median
+  // player who had drunk held 1,855 blood (1 to 699,449); all ten together ~10x that median.
+  { id: 'breach_cover', name: 'Κάλυψη της Μασκαράδας', desc: 'A failed Breach hides your helpers for 10 s, not 30.', cost: 500 },
+  { id: 'lucky_big', name: 'Μεγάλο Δώρο', desc: 'A Δώρο pays 25 minutes of production, not 15.', cost: 1000 },
+  { id: 'sheriff_luck', name: 'Ο Σερίφης σε Συμπαθεί', desc: 'The red snowflake pays out 65% of the time, not 50%.', cost: 1000 },
+  { id: 'helper_cheap', name: 'Ghouls σε Έκπτωση', desc: 'Helpers cost 10% less.', cost: 1500 },
+  { id: 'beast_tame', name: 'Εξημερωμένο Θηρίο', desc: 'Helpers keep working while the Beast is out.', cost: 1500 },
+  { id: 'frenzy_10', name: 'Frenzy x10', desc: 'Frenzy multiplies production by 10, not 7.', cost: 2000 },
+  { id: 'steak_start', name: 'Κληρονομιά: Steak του Σερίφη', desc: "Every run starts with the Sheriff's stake.", cost: 2000, needs: 'shovel_start' },
+  { id: 'upgrade_cheap', name: 'Συμβόλαιο Αίματος', desc: 'Helper upgrades cost half.', cost: 2500 },
+  { id: 'idle_24h', name: 'Ύπνος των Αρχαίων', desc: 'Helpers work up to 24 hours while you are away.', cost: 3000, needs: 'idle_12h' },
+  { id: 'keep_helpers_2', name: 'Πιστοί Ghouls II', desc: 'Keep 15% of every helper through Diablerie, not 5%.', cost: 4000, needs: 'keep_helpers' },
+  // bought again and again: x1.10 to everything per rank (multiplied, so it still matters at
+  // Blood Potency 700,000, where one more level would not); each rank costs double the last
+  { id: 'deep_blood', name: 'Βαθύτερο Αίμα', desc: 'Every rank: everything x1.10. Each rank costs double the last.', cost: 1000, repeat: true },
 ];
 const PERK_BY_ID = new Map(PERKS.map((x) => [x.id, x]));
+// the badge perks_all keeps its 12-14 goal: the 12-17 batch did not move it
+const FIRST_PERKS = ['spade_start', 'shovel_start', 'golden_more', 'buff_longer', 'idle_12h', 'keep_helpers'];
 const hasPerk = (s, id) => !!s.perks?.includes(id);
-const offlineCap = (s) => (hasPerk(s, 'idle_12h') ? 12 : 8) * 3600;
-const startTool = (s) => (hasPerk(s, 'shovel_start') ? 2 : hasPerk(s, 'spade_start') ? 1 : 0);
+const perkRank = (s, id) => (Array.isArray(s.perks) ? s.perks.filter((x) => x === id).length : 0);
+// what the next buy of a perk costs: a repeat perk doubles with each rank
+const perkCost = (s, perk) => perk.cost * (perk.repeat ? 2 ** perkRank(s, perk.id) : 1);
+const DEEP_MULT = 1.1;
+const offlineCap = (s) => (hasPerk(s, 'idle_24h') ? 24 : hasPerk(s, 'idle_12h') ? 12 : 8) * 3600;
+const startTool = (s) => (hasPerk(s, 'steak_start') ? 3 : hasPerk(s, 'shovel_start') ? 2 : hasPerk(s, 'spade_start') ? 1 : 0);
+const keepShare = (s) => (hasPerk(s, 'keep_helpers_2') ? 0.15 : hasPerk(s, 'keep_helpers') ? 0.05 : 0);
+const breachHaltSecs = (s) => (hasPerk(s, 'breach_cover') ? 10 : BREACH_HALT_SECS);
 const ACH_BONUS = 0.01;
 
 // Live events the admin starts from Admin > Snow (app_settings snow_live,
@@ -186,9 +211,11 @@ const STRIKE_DUES_MIN = 100;
 const STRIKE_TIERS = [{ share: 0.25, pay: 0.1 }, { share: 0.5, pay: 0.25 }, { share: 0.75, pay: 0.5 }];
 const strikePay = (share) => STRIKE_TIERS.reduce((pay, t) => (share >= t.share ? t.pay : pay), 0);
 const strikeActive = (strike, t) => !!strike && t >= strike.from_ms && t < strike.until_ms;
+// close_ms (optional, at or after until_ms): when the weekend's games close (the Ηλύσιο); absent = with the strike.
 function parseStrike(raw) {
   const o = parseJson(raw, null);
-  return o && o.id && [o.open_ms, o.from_ms, o.until_ms].every(Number.isFinite) && o.open_ms < o.from_ms && o.from_ms < o.until_ms ? o : null;
+  if (!(o && o.id && [o.open_ms, o.from_ms, o.until_ms].every(Number.isFinite) && o.open_ms < o.from_ms && o.from_ms < o.until_ms)) return null;
+  return { ...o, close_ms: Number.isFinite(o.close_ms) && o.close_ms >= o.until_ms ? o.close_ms : o.until_ms };
 }
 // What a member gets back after the strike: the dues and the union's share of them again.
 const strikeRefund = (paid, share) => Math.floor(paid * (1 + share));
@@ -225,10 +252,12 @@ const parseStats = (raw) => { const o = parseJson(raw, {}); return o && typeof o
 const stat = (s, k) => Number(s.stats?.[k]) || 0;
 const bump = (s, k, by = 1) => { s.stats[k] = stat(s, k) + by; };
 
-const helperPrice = (id, owned) => {
+// `s` (optional): the save, for the helper_cheap perk
+const helperPrice = (id, owned, s = null) => {
   const h = HELPERS.find((x) => x.id === id);
-  return h ? Math.ceil(h.base * GROWTH ** (Number(owned) || 0)) : null;
+  return h ? Math.ceil(h.base * GROWTH ** (Number(owned) || 0) * (s && hasPerk(s, 'helper_cheap') ? 0.9 : 1)) : null;
 };
+const upgradePrice = (s, u) => (hasPerk(s, 'upgrade_cheap') ? Math.ceil(u.price / 2) : u.price);
 
 // +1e-9: cbrt(27) is 3.0000000000000004 but cbrt(64e8 / 1e8) can land a hair under 4
 const prestigeFor = (total) => Math.floor(Math.cbrt(Math.max(0, Number(total) || 0) / PRESTIGE_UNIT) + 1e-9);
@@ -252,7 +281,7 @@ function repairPotency(s) {
 // worth (PRESTIGE_BONUS) to the Diablerie bonus instead (user rule 12-14).
 const secretCount = (s) => (s.achievements || []).filter((id) => SECRET_IDS.has(id)).length;
 const bloodBonus = (s) => PRESTIGE_BONUS * ((Number(s.prestige) || 0) + secretCount(s));
-const mult = (s) => (1 + bloodBonus(s)) * (1 + ACH_BONUS * ((s.achievements?.length || 0) - secretCount(s)));
+const mult = (s) => (1 + bloodBonus(s)) * (1 + ACH_BONUS * ((s.achievements?.length || 0) - secretCount(s))) * DEEP_MULT ** perkRank(s, 'deep_blood');
 const helperMult = (id, upgrades) => 2 ** UPGRADE_AT.filter((_, k) => upgrades?.includes(`${id}:${k}`)).length;
 
 // Snow per second from helpers, with upgrades, achievements and Diablerie; no
@@ -288,7 +317,7 @@ function factorAt(s, t, eventFrom, live = null, strike = null) {
   let f = 1;
   if (strikeActive(strike, t)) f *= strike.pay;
   if (liveActive(live, 'storm', t)) f *= STORM_MULT;
-  if (s.buff && BUFFS[s.buff]?.prod > 1 && Number(s.buff_until_ms) > t) f *= BUFFS[s.buff].prod;
+  if (s.buff && BUFFS[s.buff]?.secs && Number(s.buff_until_ms) > t) f *= buffProd(s, s.buff);
   if (eventFrom != null && t >= eventFrom) f *= EVENT_MULT;
   return f;
 }
@@ -332,7 +361,7 @@ function feedHunger(s, clicks, nowMs) {
   if (h < HUNGER_MAX) { s.hunger = h; return false; }
   s.hunger = 0;
   s.beast_until_ms = nowMs + BEAST_SECS * 1000;
-  s.halt_until_ms = Math.max(Number(s.halt_until_ms) || 0, s.beast_until_ms);
+  if (!hasPerk(s, 'beast_tame')) s.halt_until_ms = Math.max(Number(s.halt_until_ms) || 0, s.beast_until_ms);
   bump(s, 'beasts');
   return true;
 }
@@ -342,14 +371,14 @@ function feedHunger(s, clicks, nowMs) {
 function rollGolden(s, nowMs, first, rand = Math.random) {
   if (first) return { kind: 'gift', amount: STARTER_GIFT };
   const r = rand();
-  if (r < 0.5) return { kind: 'lucky', amount: Math.max(LUCKY_MIN, Math.round(perSec(s) * LUCKY_SECS)) };
+  if (r < 0.5) return { kind: 'lucky', amount: Math.max(LUCKY_MIN, Math.round(perSec(s) * luckySecs(s))) };
   const kind = r < 0.8 ? 'frenzy' : 'rush';
   return { kind, until: nowMs + BUFFS[kind].secs * (hasPerk(s, 'buff_longer') ? 1.25 : 1) * 1000 };
 }
 
 // Red (Hunter) snowflake: win an hour of production, or the Sheriff takes a tithe.
 function rollHunter(s, rand = Math.random) {
-  return rand() < 0.5
+  return rand() < (hasPerk(s, 'sheriff_luck') ? 0.65 : 0.5)
     ? { kind: 'win', amount: Math.max(HUNTER_WIN_MIN, Math.round(perSec(s) * HUNTER_WIN_SECS)) }
     : { kind: 'loss', amount: -Math.floor(s.balance * HUNTER_TITHE) };
 }
@@ -390,7 +419,7 @@ const ACHIEVEMENTS = [
   { id: 'upgrades_all', name: 'Όλα τα Upgrades', desc: 'Buy every helper upgrade.', test: (s) => UPGRADES.every((u) => s.upgrades.includes(u.id)) },
   { id: 'prestige_10', name: 'Elder Blood', desc: 'Reach Blood Potency 10.', test: (s) => (Number(s.prestige) || 0) >= 10 },
   { id: 'prestige_50', name: 'Μεθουσέλας', desc: 'Reach Blood Potency 50.', test: (s) => (Number(s.prestige) || 0) >= 50 },
-  { id: 'perks_all', name: 'Δεσμός Αίματος', desc: 'Buy every Blood Bond perk.', test: (s) => PERKS.every((x) => hasPerk(s, x.id)) },
+  { id: 'perks_all', name: 'Δεσμός Αίματος', desc: 'Buy the six first Blood Bond perks.', test: (s) => FIRST_PERKS.every((id) => hasPerk(s, id)) },
   { id: 'nights_20', name: 'Είκοσι Νύχτες', desc: 'Play on 20 different nights.', test: (s) => stat(s, 'nights') >= 20 },
   // Κάλαντα (services/snowCarols.js, 12-16): carol_visits = havens that paid a treat
   { id: 'carols_10', name: 'Κάλαντα σε Δέκα Πόρτες', desc: 'Sing carols at 10 havens.', test: (s) => stat(s, 'carol_visits') >= 10 },
@@ -444,12 +473,35 @@ function notePlay(s, nowMs) {
 // one fixed row (user_id -1: no such user, so he passes the not-admin check and
 // never shows anyone's avatar). Remove both lines to take him off the boards.
 const THYMIOS = { id: -1000006, name: 'Θύμιος Ραντζαίος', clan: 'Toreador', st: 'ST Kikos' };
-const CHARS_SQL = `(SELECT id, name, clan, user_id, is_hidden, is_deceased, is_left, is_exiled, is_missing, is_called, retired_user_id FROM characters
+// The snow save belongs to the PLAYER (user 12-17): after a death the new character plays the old
+// save under the old name, clan and avatar, and nothing is transferred. snow_identity (migration
+// 0106, written by the snow gate) points a player at the retired character that holds the save.
+// savedSql(a): alias `a` is a character with a save to play.
+const savedSql = (a, n = 'snow_sg') => `EXISTS (SELECT 1 FROM snow_game ${n} WHERE ${n}.character_id = ${a}.id AND (${n}.last_golden_at IS NOT NULL OR ${n}.total > 0))`;
+// CHARS_SQL shows that retired character as played by the player's current one (its owner and its
+// hidden/dead/left status) and leaves the current character out: it owns no save. It reads no
+// snow_game, so queries that update snow_game through it take no extra locks.
+const CHARS_SQL = `(SELECT c.id, c.name, c.clan,
+    IF(cur.id IS NULL, c.user_id, cur.user_id) AS user_id, IF(cur.id IS NULL, c.is_hidden, cur.is_hidden) AS is_hidden,
+    IF(cur.id IS NULL, c.is_deceased, cur.is_deceased) AS is_deceased, IF(cur.id IS NULL, c.is_left, cur.is_left) AS is_left,
+    IF(cur.id IS NULL, c.is_exiled, cur.is_exiled) AS is_exiled, IF(cur.id IS NULL, c.is_missing, cur.is_missing) AS is_missing,
+    IF(cur.id IS NULL, c.is_called, cur.is_called) AS is_called, c.retired_user_id
+  FROM characters c
+  LEFT JOIN snow_identity si ON si.character_id = c.id AND c.user_id IS NULL
+  LEFT JOIN characters cur ON cur.user_id = si.user_id
+  WHERE NOT (c.user_id IS NOT NULL AND EXISTS (SELECT 1 FROM snow_identity s2 JOIN characters o ON o.id = s2.character_id
+                                               WHERE s2.user_id = c.user_id AND o.user_id IS NULL))
   UNION ALL SELECT ${THYMIOS.id}, '${THYMIOS.name}', '${THYMIOS.clan}', -1, 0, 0, 0, 0, 0, 0, NULL)`;
 const notAdminSql = (a = 'c') => `NOT EXISTS (SELECT 1 FROM users snow_au WHERE snow_au.id = ${a}.user_id AND snow_au.role = 'admin')`;
 const activeSql = (a = 'c') => `${a}.user_id IS NOT NULL AND COALESCE(${a}.is_hidden, 0) = 0 AND COALESCE(${a}.is_deceased, 0) = 0
   AND COALESCE(${a}.is_left, 0) = 0 AND COALESCE(${a}.is_exiled, 0) = 0 AND COALESCE(${a}.is_missing, 0) = 0 AND COALESCE(${a}.is_called, 0) = 0
   AND ${notAdminSql(a)}`;
+
+// Board and clan totals also keep a RETIRED character's frozen save under its own name and clan
+// (user 12-17): a new character after a death starts a fresh save, nothing is transferred.
+// Hidden and admin-owned ones still never count. Nothing else (feed, gifts, name pools) uses this.
+const scoredSql = (a = 'c') => `(${activeSql(a)} OR (${a}.user_id IS NULL AND ${a}.retired_user_id IS NOT NULL AND COALESCE(${a}.is_hidden, 0) = 0
+  AND NOT EXISTS (SELECT 1 FROM users snow_ru WHERE snow_ru.id = ${a}.retired_user_id AND snow_ru.role = 'admin')))`;
 
 // The season: December to 8 January (Athens), user's call 12-14. Season Y
 // runs through 8 Jan Y+1 and closes at 00:00 Athens on 9 Jan (22:00 UTC on
@@ -474,8 +526,8 @@ const seasonFinished = (season, nowMs = Date.now()) => nowMs >= seasonEnd(season
 module.exports = {
   TOOLS, HELPERS, HELPER_IDS, UPGRADES, UPGRADE_BY_ID, BUFFS, ACHIEVEMENTS, GROWTH, MAX_CPS, CLICK_WINDOW_SECS, FIRST_CLICK_SECS,
   OFFLINE_CAP_SECS, GOLDEN_COOLDOWN_SECS, LUCKY_SECS, LUCKY_MIN, STARTER_GIFT, HUNGER_MAX, HUNGER_PER_CLICK, HUNGER_DECAY, BEAST_SECS, BEAST_CLICK,
-  BREACH_HALT_SECS, PRESTIGE_UNIT, PRESTIGE_BONUS, PERKS, PERK_BY_ID, hasPerk, offlineCap, startTool, prestigeNeed, repairPotency, noteNight, GIFT_MAX_SHARE, GIFT_MIN, GIFT_TAX, GIFT_COOLDOWN_SECS, HUNTER_TITHE, EVENT_MULT,
+  BREACH_HALT_SECS, PRESTIGE_UNIT, PRESTIGE_BONUS, PERKS, PERK_BY_ID, hasPerk, perkRank, perkCost, keepShare, breachHaltSecs, luckySecs, buffProd, upgradePrice, offlineCap, startTool, prestigeNeed, repairPotency, noteNight, GIFT_MAX_SHARE, GIFT_MIN, GIFT_TAX, GIFT_COOLDOWN_SECS, HUNTER_TITHE, EVENT_MULT,
   toolAt, nextToolPrice, parseHelpers, parseList, parseStats, stat, bump, helperPrice, helperMult, prestigeFor, mult,
   perSec, perClick, buffActive, beastActive, halted, factorAt, eventDay, athens, produced, allowedClicks, hungerNow, feedHunger,
-  rollGolden, rollHunter, adventToday, adventPresent, checkAchievements, SECRET_IDS, LIVE, LIVE_MAX_MIN, STORM_MULT, STRIKE_DUES_SHARE, STRIKE_DUES_MIN, STRIKE_TIERS, strikePay, strikeActive, parseStrike, strikeRefund, RAIN_COOLDOWN_SECS, RAIN_LUCKY_SHARE, GOBLIN_CAP, GOBLIN_GAP_MS, GOBLIN_SECS, GOBLIN_MIN, liveActive, parseLive, secretCount, bloodBonus, seasonKey, seasonEnd, seasonOpen, seasonFinished, notePlay, activeSql, notAdminSql, THYMIOS, CHARS_SQL,
+  rollGolden, rollHunter, adventToday, adventPresent, checkAchievements, SECRET_IDS, LIVE, LIVE_MAX_MIN, STORM_MULT, STRIKE_DUES_SHARE, STRIKE_DUES_MIN, STRIKE_TIERS, strikePay, strikeActive, parseStrike, strikeRefund, RAIN_COOLDOWN_SECS, RAIN_LUCKY_SHARE, GOBLIN_CAP, GOBLIN_GAP_MS, GOBLIN_SECS, GOBLIN_MIN, liveActive, parseLive, secretCount, bloodBonus, seasonKey, seasonEnd, seasonOpen, seasonFinished, notePlay, activeSql, scoredSql, savedSql, notAdminSql, THYMIOS, CHARS_SQL,
 };

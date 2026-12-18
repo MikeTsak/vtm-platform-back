@@ -105,6 +105,16 @@ test('door check-in accepts a ticket once', async () => {
   expect(json(await scan(t.code.toLowerCase())).result).toBe('ok');
   expect(json(await scan(t.code)).result).toBe('already');
   expect(json(await scan('NOPE')).result).toBe('unknown');
+  // the scanner passes the night it is checking: a ticket for another night is refused and NOT marked
+  const [[other]] = await pool.query('SELECT code FROM tickets WHERE checked_in_at IS NULL LIMIT 1');
+  if (other) {
+    const wrong = json(await app.inject({ method: 'POST', url: '/api/admin/tickets/checkin', headers: { cookie: admin.cookie }, payload: { code: other.code, ticket_event_id: 999999 } }));
+    expect(wrong.result).toBe('wrong_night');
+    const [[still]] = await pool.query('SELECT checked_in_at FROM tickets WHERE code = ?', [other.code]);
+    expect(still.checked_in_at).toBeNull();
+  }
+  const first = json(await scan(t.code));
+  expect(first).toMatchObject({ result: 'already', party: expect.any(Number), party_in: expect.any(Number) });
 });
 
 test('google calendar link uses Athens time', () => {

@@ -3,6 +3,7 @@
 // NPC CRUD and NPC XP spending — Storyteller only.
 const { runPurchase, PurchaseError } = require('../utils/xpPurchase');
 const { parseSheet } = require('../utils/sheet');
+const { validateSheetDates } = require('../utils/sheetDates');
 const { deleteCdnAsset } = require('../utils/cdnMedia');
 
 module.exports = async function (fastify, opts) {
@@ -33,6 +34,8 @@ module.exports = async function (fastify, opts) {
   fastify.post('/api/admin/npcs', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
   const { name, clan, sheet } = req.body;
     if (!name || !clan) return reply.status(400).send({ error: 'Name and clan are required' });
+    const dateErr = sheet ? validateSheetDates(parseSheet(sheet), 'character') : null;
+    if (dateErr) return reply.status(400).send({ error: dateErr });
 
     const [r] = await pool.query(
       'INSERT INTO npcs (name, clan, sheet, xp) VALUES (?,?,?,?)',
@@ -60,7 +63,11 @@ module.exports = async function (fastify, opts) {
     const fields = [], vals = [];
     if (name != null) { fields.push('name=?'); vals.push(name); }
     if (clan != null) { fields.push('clan=?'); vals.push(clan); }
-    if (sheet !== undefined) { fields.push('sheet=?'); vals.push(sheet ? JSON.stringify(sheet) : null); }
+    if (sheet !== undefined) {
+      const dateErr = sheet ? validateSheetDates(parseSheet(sheet), 'character') : null;
+      if (dateErr) return reply.status(400).send({ error: dateErr });
+      fields.push('sheet=?'); vals.push(sheet ? JSON.stringify(sheet) : null);
+    }
     if (typeof xp === 'number') { fields.push('xp=?'); vals.push(xp); }
     if (!fields.length) return reply.status(400).send({ error: 'Nothing to update' });
 

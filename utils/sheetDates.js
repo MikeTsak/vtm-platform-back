@@ -8,7 +8,83 @@
 const CHARACTER_DATES = ['birthDate', 'deathDate'];
 const RETAINER_DATES = ['birthDate', 'ghouledDate'];
 
-const isDate = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v));
+const isDate = (v) => {
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const [y, m, d] = v.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+};
+
+const MIN_ADULT_AGE = 18;
+
+const toISODate = (d) => {
+  if (!d) return null;
+  const dt = d instanceof Date ? d : new Date(d);
+  return Number.isNaN(dt.getTime()) ? null : dt.toISOString().slice(0, 10);
+};
+
+/** True when `refStr` is on or after the `minAge`th birthday of `birthStr` (YYYY-MM-DD). */
+function isAtLeastAge(birthStr, refStr, minAge = MIN_ADULT_AGE) {
+  if (!isDate(birthStr) || !isDate(refStr)) return false;
+  const [by, bm, bd] = birthStr.split('-').map(Number);
+  const [ry, rm, rd] = refStr.split('-').map(Number);
+  return Date.UTC(by + minAge, bm - 1, bd) <= Date.UTC(ry, rm - 1, rd);
+}
+
+/**
+ * Enforce 18+ (no minors/children) on character, retainer, and ghoul life dates.
+ * Returns an error string, or null when valid.
+ * @param {object} sheet
+ * @param {'character'|'retainer'} kind
+ * @param {{ now?: Date, createdAt?: Date|string }} [opts]
+ */
+function validateSheetDates(sheet, kind = 'character', opts = {}) {
+  if (!sheet || typeof sheet !== 'object') return null;
+  const now = opts.now || new Date();
+  const today = toISODate(now);
+  const birth = sheet.birthDate;
+
+  if (birth !== undefined && birth !== null && birth !== '') {
+    if (!isDate(birth)) return 'Birth date must be a valid YYYY MM DD date.';
+    if (birth > today) return 'Birth date cannot be in the future.';
+    if (!isAtLeastAge(birth, today, MIN_ADULT_AGE)) {
+      return 'Characters, retainers, and ghouls must be at least 18 years old: no minors allowed.';
+    }
+  }
+
+  if (kind === 'character') {
+    const death = sheet.deathDate;
+    if (death !== undefined && death !== null && death !== '') {
+      if (!isDate(death)) return 'Embrace date must be a valid YYYY MM DD date.';
+      if (death > today) return 'Embrace date cannot be in the future.';
+      if (birth && isDate(birth)) {
+        if (death < birth) return 'Embrace date cannot be before birth date.';
+        if (!isAtLeastAge(birth, death, MIN_ADULT_AGE)) {
+          return 'A character cannot be Embraced as a minor: must be at least 18 years old at the Embrace.';
+        }
+      }
+    }
+  } else if (kind === 'retainer') {
+    const ghouled = sheet.ghouledDate;
+    if (ghouled !== undefined && ghouled !== null && ghouled !== '') {
+      if (!isDate(ghouled)) return 'Ghouling date must be a valid YYYY MM DD date.';
+      if (ghouled > today) return 'Ghouling date cannot be in the future.';
+      if (birth && isDate(birth)) {
+        if (ghouled < birth) return 'Ghouling date cannot be before birth date.';
+        if (sheet.isGhoul === true && !isAtLeastAge(birth, ghouled, MIN_ADULT_AGE)) {
+          return 'A ghoul cannot be ghouled as a minor: must be at least 18 years old at ghouling.';
+        }
+      }
+    } else if (sheet.isGhoul === true && birth && isDate(birth) && opts.createdAt) {
+      const createdISO = toISODate(opts.createdAt);
+      if (createdISO && !isAtLeastAge(birth, createdISO, MIN_ADULT_AGE)) {
+        return 'A ghoul cannot be ghouled as a minor: must be at least 18 years old at ghouling.';
+      }
+    }
+  }
+
+  return null;
+}
 
 /**
  * The date fields (and `datesSetAt`) to write, from the stored sheet and what
@@ -88,4 +164,4 @@ async function notifyNewDates(deps, userId, stored, saved, keys, opts = {}) {
   }
 }
 
-module.exports = { CHARACTER_DATES, RETAINER_DATES, setOnceDates, withSetOnceDates, newDatesMessage, notifyNewDates };
+module.exports = { CHARACTER_DATES, RETAINER_DATES, setOnceDates, withSetOnceDates, newDatesMessage, notifyNewDates, isAtLeastAge, validateSheetDates };

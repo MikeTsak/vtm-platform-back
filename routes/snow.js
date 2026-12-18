@@ -20,13 +20,14 @@ const { bannerEmitter } = require('../services/banner');
 const game = require('../services/snowGame');
 const { isAdmin } = require('../services/guards');
 const { buildSnowStats } = require('../services/snowStats');
+const { buildHavenStats } = require('../services/snowHavenStats');
 const { buildFeed } = require('../services/snowFeed');
 const casino = require('../services/snowCasino');
 const poker = require('../services/snowPoker');
 const bjm = require('../services/snowBlackjack');
 const roulette = require('../services/snowRoulette');
 const carols = require('../services/snowCarols');
-const gateRules = require('../services/snowGate');
+const ely = require('../services/snowElysium');
 const crypto = require('crypto');
 
 // SNOW_CACHE_MS (read per call) overrides the short per-process caches below; tests set 0.
@@ -43,6 +44,12 @@ module.exports = async function (fastify, opts) {
     ...(await buildSnowStats(pool, new Date(), { doors: await carolHosts() })), // the Κάλαντα doors: hidden hosts never show
   }));
 
+  // Admin > Snow > Haven: the Haven weekend in stat cards (services/snowHavenStats.js), this weekend's houses only.
+  fastify.get('/api/admin/snow/haven/stats', { preHandler: [authRequired, requireAdmin] }, async () => {
+    const strike = game.parseStrike(await getSetting('snow_strike', ''));
+    return buildHavenStats(pool, new Date(), strike?.id || null);
+  });
+
   const gate = async (req, reply) => {
     if (!game.seasonOpen()) return reply.code(403).send({ error: 'The snow season is over. See you in December.' });
     if ((await getSetting('snow_enabled', 'false')) !== 'true') {
@@ -56,13 +63,28 @@ module.exports = async function (fastify, opts) {
     // Admins have no character: they get a practice row keyed -user_id, which no
     // board/clan/gift query can reach (they all JOIN characters), and can't gift.
     if (!ch && !isAdmin(req.user)) return reply.code(403).send({ error: 'You need a character to play.' });
+    // The save belongs to the player: a new character after a death plays the old character's save under
+    // the old name and clan (snow_identity, shown through CHARS_SQL), nothing is moved. Pinned the first
+    // time the player opens the game with a new character; a restored character is simply current again.
+    let playId = ch?.id;
+    if (ch) {
+      const [[si]] = await pool.query('SELECT character_id FROM snow_identity WHERE user_id = ?', [req.user.id]);
+      if (si) playId = si.character_id;
+      else {
+        const [[old]] = await pool.query(
+          `SELECT o.id FROM characters o WHERE o.retired_user_id = ? AND o.user_id IS NULL AND ${game.savedSql('o')} ORDER BY o.id LIMIT 1`, [req.user.id]);
+        if (old) {
+          await pool.query('INSERT IGNORE INTO snow_identity (user_id, character_id) VALUES (?, ?)', [req.user.id, old.id]);
+          playId = old.id;
+        }
+      }
+    }
     const [[me]] = ch ? [[null]] : await pool.query('SELECT display_name FROM users WHERE id = ?', [req.user.id]);
     req.snow = me?.display_name === game.THYMIOS.st
       ? { season: game.seasonKey(), charId: game.THYMIOS.id, hidden: false } // plays and ranks as the NPC
       : ch
-      ? { season: game.seasonKey(), charId: ch.id, hidden: !!ch.is_hidden || isAdmin(req.user), admin: isAdmin(req.user) } // admin snow never ranks or counts
+      ? { season: game.seasonKey(), charId: playId, hidden: !!ch.is_hidden || isAdmin(req.user), admin: isAdmin(req.user) } // admin snow never ranks or counts
       : { season: game.seasonKey(), charId: -req.user.id, hidden: true, practice: true };
-    if (ch) await adoptRetiredSave(req.user.id, req.snow);
     await pool.query('INSERT IGNORE INTO snow_game (season, character_id) VALUES (?, ?)', [req.snow.season, req.snow.charId]);
     gateCache.set(req.user.id, { at: Date.now(), snow: req.snow });
   };
@@ -80,33 +102,6 @@ module.exports = async function (fastify, opts) {
       'INSERT INTO snow_game (season, character_id, balance) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE balance = balance + VALUES(balance)',
       [season, ch ? ch.id : -a.id, cut]
     );
-  }
-  // The snow save belongs to the player, not the character: when a character
-  // dies or retires (services/characterRetirement.js frees characters.user_id
-  // and sets retired_user_id), the player's next character takes the old save
-  // over the first time it opens the game, and a restore moves it back the
-  // same way. Only into an empty, locked row; the guarded DELETE and UPDATE
-  // IGNORE make two racing requests harmless (the loser changes nothing, and a
-  // half-done move finishes on the next request).
-  async function adoptRetiredSave(userId, { season, charId }) {
-    const [[mine]] = await pool.query('SELECT total, (last_golden_at IS NOT NULL) AS unlocked FROM snow_game WHERE season = ? AND character_id = ?', [season, charId]);
-    if (mine && (mine.unlocked || Number(mine.total) > 0)) return;
-    const [[old]] = await pool.query(
-      `SELECT g.character_id FROM snow_game g JOIN characters c ON c.id = g.character_id
-        WHERE g.season = ? AND c.retired_user_id = ? AND c.user_id IS NULL AND c.id <> ? AND (g.last_golden_at IS NOT NULL OR g.total > 0)
-        ORDER BY g.total DESC LIMIT 1`,
-      [season, userId, charId]
-    );
-    if (!old) return;
-    if (mine) {
-      const [del] = await pool.query('DELETE FROM snow_game WHERE season = ? AND character_id = ? AND last_golden_at IS NULL AND total = 0', [season, charId]);
-      if (!del.affectedRows) return;
-    }
-    const [moved] = await pool.query('UPDATE IGNORE snow_game SET character_id = ? WHERE season = ? AND character_id = ?', [charId, season, old.character_id]);
-    if (!moved.affectedRows) return;
-    for (const t of ['snow_events', 'snow_activity', 'snow_carol_runs']) {
-      await pool.query(`UPDATE IGNORE ${t} SET character_id = ? WHERE season = ? AND character_id = ?`, [charId, season, old.character_id]);
-    }
   }
   const pre = { preHandler: [authRequired, gate] };
   const adminOnly = { preHandler: [authRequired, requireAdmin] };
@@ -219,16 +214,30 @@ module.exports = async function (fastify, opts) {
         since_golden: num(r.since_golden), golden_now: false, live, strike,
       };
       const events = [];
-      s.log = (kind, ref = null, amount = null) => events.push([kind, ref == null ? null : String(ref).slice(0, 32), amount]);
+      // at: when it happened, if not now (the Haven's moments carry their game time)
+      s.log = (kind, ref = null, amount = null, at = now) => events.push([kind, ref == null ? null : String(ref).slice(0, 32), amount, Math.min(at, now)]);
       s.bets = []; // casino bets in full, for snow_casino_bets
       s.carols = []; // Κάλαντα songs in full, for snow_carol_runs (carolRow)
       s.casino_net = 0; // what the casino moved total by: kept out of snow_activity (city goal, stats)
       const before = { total: s.total, clicks: game.stat(s, 'clicks'), play: game.stat(s, 'play_s') };
+      // Everyone plays (user 12-17): a save opens unlocked the first time it is read, with the starter
+      // gift the first golden flake used to give. last_golden_at is still "playing" everywhere else.
+      if (!s.unlocked) {
+        s.unlocked = true;
+        s.golden_now = true;
+        s.since_golden = 0; // the golden flake cooldown starts now, like after a catch
+        s.tick_ms = now;
+        s.balance += game.STARTER_GIFT;
+        s.total += game.STARTER_GIFT;
+        s.log('unlock', 'auto', game.STARTER_GIFT);
+      }
       // Helpers only work once the game is unlocked.
       const made = s.unlocked ? game.produced(s, now, live, strike) : { secs: 0, amount: 0 };
       s.balance += made.amount;
       s.total += made.amount;
       if (s.unlocked) { s.tick_ms = now; game.noteNight(s, now); game.notePlay(s, now); }
+      // the Haven (services/snowElysium.js) runs on by itself; its snow is cleared once collected
+      if (strike && ely.founded(s.stats.ely) && s.stats.ely.sid === strike.id) ely.settle(s.stats.ely, now, strike); // the snow waits in the rooms for a tap
       const repaired = game.repairPotency(s);
       if (repaired) s.log('repair', 'potency', repaired);
 
@@ -237,6 +246,7 @@ module.exports = async function (fastify, opts) {
       if (made.secs >= game.offlineCap(s)) s.stats.long_sleep = 1;
       const fresh = s.unlocked ? game.checkAchievements(s, now) : [];
       for (const id of fresh) s.log('badge', id);
+      if (s.stats.ely?.ev) { for (const [kind, ref, amount, at] of s.stats.ely.ev) s.log(kind, ref, amount, at); delete s.stats.ely.ev; } // the Haven's moments (snowElysium note())
       await conn.query(
         `UPDATE snow_game
             SET balance = ?, total = ?, tool = ?, helpers = ?, tick_ms = ?, click_ms = ?, buff = ?, buff_until_ms = ?,
@@ -252,7 +262,7 @@ module.exports = async function (fastify, opts) {
       if (events.length) {
         await conn.query(
           'INSERT INTO snow_events (season, character_id, kind, ref, amount, at_utc) VALUES ?',
-          [events.map(([kind, ref, amount]) => [ids.season, ids.charId, kind, ref, amount, new Date(now).toISOString().slice(0, 23).replace('T', ' ')])]
+          [events.map(([kind, ref, amount, at]) => [ids.season, ids.charId, kind, ref, amount, new Date(at).toISOString().slice(0, 23).replace('T', ' ')])]
         );
       }
       if (s.bets.length) {
@@ -299,7 +309,7 @@ module.exports = async function (fastify, opts) {
     const p = pool.query(
       `SELECT g.character_id, g.total, g.tool, c.name
          FROM snow_game g JOIN ${game.CHARS_SQL} c ON c.id = g.character_id
-        WHERE g.season = ? AND g.total > 0 AND ${game.activeSql()}
+        WHERE g.season = ? AND g.total > 0 AND ${game.scoredSql()}
         ORDER BY g.total DESC, g.character_id`, // everyone in play, not just a top 10 (user 12-15)
       [season]
     ).then(([rows]) => rows);
@@ -323,7 +333,7 @@ module.exports = async function (fastify, opts) {
       per_sec: game.perSec(s) * game.factorAt(s, now, game.eventDay(now) ? now : null, s.live, s.strike),
       live: liveOut(s.live, now),
       strike: strikeView(s, now),
-      gate: s.strike && now >= s.strike.open_ms && now < s.strike.until_ms ? { open: true } : undefined, // the Πύλη tab
+      ely: s.strike && now >= s.strike.open_ms && (ely.isOpen(s.strike, now) || elyHouse(s)) ? { open: ely.isOpen(s.strike, now) } : undefined, // the Haven tab: nothing before it opens
       per_click: game.perClick(s, now),
       mult: game.mult(s),
       buff: buff ? { kind: buff, name: game.BUFFS[buff].name, left_ms: s.buff_until_ms - now } : null,
@@ -342,7 +352,7 @@ module.exports = async function (fastify, opts) {
       prestige_bonus: game.PRESTIGE_BONUS,
       prestige_unit: game.PRESTIGE_UNIT, // level L at L^3 * unit cleared
       blood: s.blood,
-      perks: game.PERKS.map((x) => ({ ...x, owned: game.hasPerk(s, x.id) })),
+      perks: game.PERKS.map((x) => ({ ...x, owned: game.hasPerk(s, x.id), rank: game.perkRank(s, x.id), cost: game.perkCost(s, x) })),
       offline_hours: game.offlineCap(s) / 3600,
       gift_wait_s: giftWait,
       gift_max: Math.floor(s.balance * game.GIFT_MAX_SHARE),
@@ -351,16 +361,17 @@ module.exports = async function (fastify, opts) {
       tools: game.TOOLS,
       next_tool_price: game.nextToolPrice(s.tool),
       helpers: game.HELPERS.map((h) => ({
-        ...h, owned: s.helpers[h.id], price: game.helperPrice(h.id, s.helpers[h.id]), mult: game.helperMult(h.id, s.upgrades),
+        ...h, owned: s.helpers[h.id], price: game.helperPrice(h.id, s.helpers[h.id], s), mult: game.helperMult(h.id, s.upgrades),
       })),
       // upgrades the player can see: bought, or unlocked by owning enough
       upgrades: game.UPGRADES
         .filter((u) => s.upgrades.includes(u.id) || s.helpers[u.helper] >= u.at)
-        .map((u) => ({ ...u, owned: s.upgrades.includes(u.id) })),
-      // an unearned secret badge shows nothing but that it exists
-      achievements: game.ACHIEVEMENTS.map(({ test, ...a }) => {
+        .map((u) => ({ ...u, price: game.upgradePrice(s, u), owned: s.upgrades.includes(u.id) })),
+      // an unearned secret badge shows nothing but that it exists: not even its id (readable in the
+      // browser's network tab), only a running number
+      achievements: game.ACHIEVEMENTS.map(({ test, ...a }, k) => {
         const earned = s.achievements.includes(a.id);
-        return a.secret && !earned ? { id: a.id, secret: true, name: '???', desc: 'A secret badge.', earned } : { ...a, earned };
+        return a.secret && !earned ? { id: `secret-${k}`, secret: true, name: '???', desc: 'A secret badge.', earned } : { ...a, earned };
       }),
       blood_bonus: game.bloodBonus(s),
       fresh_achievements: fresh,
@@ -435,13 +446,13 @@ module.exports = async function (fastify, opts) {
     const res = await withRow(req.snow, (s) => {
       if (!s.unlocked) return LOCKED;
       let price;
-      if (kind === 'helper' && game.HELPER_IDS.has(id)) price = game.helperPrice(id, s.helpers[id]);
+      if (kind === 'helper' && game.HELPER_IDS.has(id)) price = game.helperPrice(id, s.helpers[id], s);
       else if (kind === 'tool') price = game.nextToolPrice(s.tool);
       else if (kind === 'upgrade' && game.UPGRADE_BY_ID.has(id)) {
         const u = game.UPGRADE_BY_ID.get(id);
         if (s.upgrades.includes(id)) return { fail: { code: 409, error: 'Already bought.' } };
         if (s.helpers[u.helper] < u.at) return { fail: { code: 409, error: `Own ${u.at} of that helper first.` } };
-        price = u.price;
+        price = game.upgradePrice(s, u);
       } else return { fail: { code: 400, error: 'Unknown item.' } };
       if (price == null) return { fail: { code: 409, error: 'You already have the best tool.' } };
       if (s.balance < price) return { fail: { code: 409, error: 'Not enough snow for that yet.' } };
@@ -464,7 +475,7 @@ module.exports = async function (fastify, opts) {
       // Χρυσή Βροχή: flakes every few seconds, so only small Δώρα, never Frenzy/Rush (that would be x7 for the whole event)
       const rain = !first && game.liveActive(s.live, 'golden_rain', now);
       const g = rain
-        ? { kind: 'lucky', amount: Math.max(game.LUCKY_MIN, Math.round(game.perSec(s) * game.LUCKY_SECS * game.RAIN_LUCKY_SHARE)) }
+        ? { kind: 'lucky', amount: Math.max(game.LUCKY_MIN, Math.round(game.perSec(s) * game.luckySecs(s) * game.RAIN_LUCKY_SHARE)) }
         : game.rollGolden(s, now, first);
       if (g.amount) { s.balance += g.amount; s.total += g.amount; }
       if (g.until) { s.buff = g.kind; s.buff_until_ms = g.until; }
@@ -525,7 +536,7 @@ module.exports = async function (fastify, opts) {
       if (ok) game.bump(s, 'breach_ok');
       else {
         game.bump(s, 'breach_fail');
-        s.halt_until_ms = Math.max(Number(s.halt_until_ms) || 0, now + game.BREACH_HALT_SECS * 1000);
+        s.halt_until_ms = Math.max(Number(s.halt_until_ms) || 0, now + game.breachHaltSecs(s) * 1000);
       }
       return {};
     });
@@ -591,7 +602,7 @@ module.exports = async function (fastify, opts) {
         s.log('will', 'aade', Math.floor(s.balance));
         await payAade(conn, req.snow.season, s.balance);
       }
-      const keep = game.hasPerk(s, 'keep_helpers') ? 0.05 : 0;
+      const keep = game.keepShare(s);
       const helpers = game.parseHelpers(Object.fromEntries(Object.entries(s.helpers).map(([id, n]) => [id, Math.floor(n * keep)])));
       Object.assign(s, {
         prestige: next, blood: s.blood + (next - s.prestige), balance: 0, tool: game.startTool(s), helpers, upgrades: [],
@@ -609,12 +620,13 @@ module.exports = async function (fastify, opts) {
     if (!perk) return reply.code(400).send({ error: 'No such perk.' });
     const res = await withRow(req.snow, (s) => {
       if (!s.unlocked) return LOCKED;
-      if (game.hasPerk(s, perk.id)) return { fail: { code: 409, error: 'Already bonded.' } };
+      if (!perk.repeat && game.hasPerk(s, perk.id)) return { fail: { code: 409, error: 'Already bonded.' } };
       if (perk.needs && !game.hasPerk(s, perk.needs)) return { fail: { code: 409, error: `Needs ${game.PERK_BY_ID.get(perk.needs).name} first.` } };
-      if (s.blood < perk.cost) return { fail: { code: 409, error: 'Not enough blood.' } };
-      s.blood -= perk.cost;
+      const cost = game.perkCost(s, perk);
+      if (s.blood < cost) return { fail: { code: 409, error: 'Not enough blood.' } };
+      s.blood -= cost;
       s.perks.push(perk.id);
-      s.log('perk', perk.id, perk.cost);
+      s.log('perk', perk.id, cost);
       s.tool = Math.max(s.tool, game.startTool(s)); // a starting tool counts from now
       return {};
     });
@@ -1250,77 +1262,82 @@ module.exports = async function (fastify, opts) {
     return send(reply, req.snow, res, res.out?.run ? { run: res.out.run } : res.out?.result ? { result: res.out.result } : {});
   });
 
-  // ── Η Πύλη του Ηλυσίου (services/snowGate.js) ──
-  // Open from the day the union opens until the strike ends: 404 on any other day.
-  const gateOpen = (strike, now) => !!strike && now >= strike.open_ms && now < strike.until_ms;
-  fastify.get('/api/snow/gate', pre, async (req, reply) => {
-    const k = await strikeNow();
-    if (!gateOpen(k, Date.now())) return reply.code(404).send({ error: 'Not found.' });
-    const [[[row]], [board]] = await Promise.all([
-      pool.query('SELECT stats FROM snow_game WHERE season = ? AND character_id = ?', [req.snow.season, req.snow.charId]),
-      pool.query(
-        `SELECT e.character_id, c.name, MAX(e.amount) AS best FROM snow_events e JOIN ${game.CHARS_SQL} c ON c.id = e.character_id
-          WHERE e.season = ? AND e.kind = 'gate_score' AND e.at_utc >= ? AND ${game.activeSql()}
-          GROUP BY e.character_id, c.name ORDER BY best DESC, e.character_id LIMIT 15`,
-        [req.snow.season, utc(k.open_ms)]
-      ),
-    ]);
+  // ── The Haven (services/snowElysium.js) ──
+  // Open from the day the union opens until the weekend closes (snow_strike open_ms .. close_ms): 404 before.
+  // The house lives in stats.ely and is settled in withRow on every request, like the helpers.
+  const elyHouse = (s) => (s.strike && ely.founded(s.stats.ely) && s.stats.ely.sid === s.strike.id ? s.stats.ely : null);
+  const union = (s) => !!s.strike && s.stats.strike_dues === s.strike.id;
+  const elyOut = (s, now) => {
+    const h = elyHouse(s);
     return {
-      tiers: gateRules.TIERS, min_stake: gateRules.MIN_STAKE, mult: gateRules.MULT,
-      best: Number(game.parseStats(row?.stats).gate_best) || 0,
-      board: board.map((b, i) => ({ rank: i + 1, name: b.name, best: Number(b.best), me: b.character_id === req.snow.charId })),
+      open: ely.isOpen(s.strike, now), union: union(s),
+      open_ms: s.strike.open_ms, close_ms: s.strike.close_ms, strike: { from_ms: s.strike.from_ms, until_ms: s.strike.until_ms, pay: ely.strikePay(s.strike) },
+      house: h ? ely.describe(h, union(s), now, ely.momentAt(s.strike, now)) : null,
     };
+  };
+  fastify.get('/api/snow/ely', pre, async (req, reply) => {
+    const res = await withRow(req.snow, (s, now) => {
+      if (!s.strike || now < s.strike.open_ms || (!ely.isOpen(s.strike, now) && !elyHouse(s))) return { fail: { code: 404, error: 'Not found.' } };
+      return { ely: elyOut(s, now) };
+    });
+    if (res.fail) return reply.code(res.fail.code).send({ error: res.fail.error });
+    return { ...ely.catalog(), ...res.out.ely, balance: res.s.balance };
   });
 
-  // { action: 'start', tier } -> the stake leaves your balance, you get the queue (cards and ledger, never which are forged);
-  // { action: 'finish', run, decisions } -> the stake is settled. A round that is never finished is a lost stake.
-  fastify.post('/api/snow/gate', pre, async (req, reply) => {
+  // { action, ... }: found | unlock {type} | build {type, f, x} | upgrade {room} | merge {room} | demolish {room}
+  // | assign {id, room|null} | admit {id, gate?} | dismiss | evict {id} | collect {room} | rush {room} | fight {room, taps}
+  // | claim {goal} | haven | flaw {flaw, take}. Taps (collect, fight) are not written to snow_events.
+  const LOGGED = { found: 'ely_found', unlock: 'ely_unlock', build: 'ely_build', upgrade: 'ely_up', merge: 'ely_merge', demolish: 'ely_down', admit: 'ely_in', evict: 'ely_out', claim: 'ely_goal', rush: 'ely_rush', glenti: 'ely_glenti', kiosk: 'ely_kiosk', haven: 'ely_haven', flaw: 'ely_flaw', assign: 'ely_move' };
+  const str = (v) => (typeof v === 'string' ? v.slice(0, 40) : null);
+  fastify.post('/api/snow/ely', pre, async (req, reply) => {
     const b = req.body || {};
-    if (b.action !== 'start' && b.action !== 'finish') return reply.code(400).send({ error: 'Unknown action.' });
     const res = await withRow(req.snow, (s, now) => {
       if (!s.unlocked) return LOCKED;
       const fail = (code, error) => ({ fail: { code, error } });
-      // like the casino: the stake already left the balance; the payout comes back and the net moves the total (never below 0), kept out of snow_activity
-      const settle = (run, pay, detail) => {
-        s.balance += pay;
-        const t0 = s.total;
-        s.total = Math.max(0, s.total + pay - run.stake);
-        s.casino_net += s.total - t0;
-        s.stats.gate_net = (Number(s.stats.gate_net) || 0) + pay - run.stake;
-        s.log('gate', run.tier, pay - run.stake);
-        s.bets.push(['gate', run.stake, pay, { tier: run.tier, ...detail }]);
-      };
-      if (b.action === 'start') {
-        if (!gateOpen(s.strike, now)) return fail(404, 'Not found.');
-        const tier = gateRules.TIERS[Number(b.tier)];
-        if (!tier) return fail(400, 'Pick a stake.');
-        if (s.stats.gate_run) { settle(s.stats.gate_run, 0, { left: true }); delete s.stats.gate_run; } // never finished: lost
-        const hour = new Date(now).toISOString().slice(0, 13);
-        const h = s.stats.gate_hour?.h === hour ? s.stats.gate_hour : { h: hour, n: 0 };
-        if (h.n >= gateRules.ROUNDS_PER_HOUR) return fail(429, 'Ο θυρωρός χρειάζεται ένα διάλειμμα. Ξαναδοκίμασε σε λίγο.');
-        const stake = Math.floor(s.balance * tier.share);
-        if (stake < gateRules.MIN_STAKE) return fail(409, `Το ποντάρισμα είναι τουλάχιστον ${gateRules.MIN_STAKE} χιόνι. Διάλεξε μεγαλύτερο ή μάζεψε κι άλλο.`);
-        s.balance -= stake;
-        s.stats.gate_hour = { h: hour, n: h.n + 1 };
-        const run = { id: crypto.randomBytes(6).toString('hex'), tier: tier.id, stake, seed: crypto.randomInt(2 ** 31), at: now };
-        s.stats.gate_run = run;
-        return { run: { id: run.id, stake, tier: tier.id, ...gateRules.publicRound(gateRules.build(tier.id, run.seed)) } };
+      if (!ely.isOpen(s.strike, now)) return fail(404, 'Not found.');
+      const h = elyHouse(s);
+      if (b.action === 'found') {
+        if (h) return fail(409, 'Το Haven σου υπάρχει ήδη.');
+        const S = ely.foundS(s.balance); // every house starts small and grows with its Haven rating
+        s.stats.ely = { ...ely.emptyHouse(S, now, `${req.snow.charId}:${s.strike.id}`), sid: s.strike.id };
+        s.log('ely_found', 0, S);
+        return {};
       }
-      const run = s.stats.gate_run;
-      if (!run || run.id !== b.run) return fail(409, 'Αυτός ο γύρος τελείωσε.');
-      delete s.stats.gate_run;
-      const elapsed = now - run.at;
-      const expired = elapsed > gateRules.RUN_MAX_MS;
-      const round = gateRules.build(run.tier, run.seed);
-      const j = gateRules.judge(round, expired ? [] : b.decisions, elapsed);
-      const pay = gateRules.payout(run.stake, j.mistakes, run.tier);
-      settle(run, pay, { mistakes: j.mistakes, total: j.total, ...(expired ? { expired: true } : {}) });
-      game.bump(s, 'gate_rounds');
-      if (j.correct > 0) s.log('gate_score', run.tier, j.correct); // the strike's board: cards read right
-      s.stats.gate_best = Math.max(Number(s.stats.gate_best) || 0, j.correct);
-      return { result: { ...j, tier: run.tier, stake: run.stake, payout: pay, net: pay - run.stake, best: s.stats.gate_best } };
+      if (!h) return fail(409, 'Στήσε πρώτα το Haven σου.');
+      const at = ely.momentAt(s.strike, now);
+      const room = str(b.room);
+      const id = str(b.id);
+      let r;
+      switch (b.action) {
+        case 'unlock': r = ely.unlock(h, str(b.type), s.balance); break;
+        case 'build': r = ely.build(h, str(b.type), Number(b.f), Number(b.x), s.balance, now); break;
+        case 'upgrade': r = ely.upgrade(h, room, s.balance, now); break;
+        case 'merge': r = ely.merge(h, room, now); break;
+        case 'demolish': r = ely.demolish(h, room); break;
+        case 'assign': r = ely.assign(h, id, b.room == null ? null : room); break;
+        case 'admit': r = ely.admit(h, id, s.balance, union(s), now, b.gate === true); break;
+        case 'dismiss': r = ely.dismiss(h); break;
+        case 'evict': r = ely.evict(h, id); break;
+        case 'collect': r = ely.collect(h, room, now); break;
+        case 'rush': r = ely.rush(h, room, now, at); break;
+        case 'glenti': r = ely.glenti(h, room, s.balance, now); break;
+        case 'fight': r = ely.fight(h, room, b.taps, now); break;
+        case 'claim': r = ely.claim(h, Number(b.goal), now); break;
+        case 'kiosk': r = ely.kiosk(h, now); break;
+        case 'haven': r = ely.raiseHaven(h, s.balance); break;
+        case 'flaw': r = ely.flaw(h, str(b.flaw), b.take === true, s.balance); break;
+        default: return fail(400, 'Unknown action.');
+      }
+      if (r.error) return fail(409, r.error);
+      const cost = r.cost || r.fee || 0;
+      s.balance -= cost;
+      if (r.snow) { s.balance += r.snow; s.total += r.snow; } // collected snow, objectives and a flaw's price count as cleared
+      const kind = b.action === 'flaw' && b.take !== true ? 'ely_buyoff' : LOGGED[b.action]; // taking a flaw pays, buying it off costs
+      if (kind) s.log(kind, id || room || str(b.type) || str(b.flaw) || (b.action === 'claim' ? String(b.goal) : null), cost || r.snow || null);
+      return { result: { incident: r.incident, done: r.done, snow: r.snow || 0, cost } };
     });
-    return send(reply, req.snow, res, res.out?.run ? { run: res.out.run } : res.out?.result ? { result: res.out.result } : {});
+    if (res.fail) return send(reply, req.snow, res);
+    return { ...(await view(req.snow, res.s, res.now, res.fresh)), ely: elyOut(res.s, res.now), result: res.out?.result };
   });
 
   // Keep my name out of the news bar's made-up gossip (real moments and the
@@ -1351,18 +1368,18 @@ module.exports = async function (fastify, opts) {
       'Έκτακτο: χιονισμένοι Kindred ανεβαίνουν στην Πάρνηθα. Λένε ότι ο Handro Giovanni μοιράζει blackjack και δεν χαμογελάει ποτέ.', ...feed.lines];
     }
     const k = await strikeNow();
-    if (k && Date.now() >= k.open_ms && Date.now() < k.until_ms + 3600e3) {
+    if (k && Date.now() >= k.open_ms && Date.now() < k.close_ms + 3600e3) {
       const pct = (x) => `${Math.round(x * 100)}%`;
       const when = new Intl.DateTimeFormat('el-GR', { weekday: 'long', hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Athens' }).format(new Date(k.from_ms));
       feed.lines = Date.now() < k.from_ms ? [
         `Απεργία των Helpers: ${when}! Ζητούν αύξηση, ζεστό καφέ και να πάνε στο περίφημο Ηλύσιο του Κίωνα Φραγκαή. Το Σωματείο γράφει μέλη, και όσο περισσότερα είναι, τόσο καλύτερα πληρώνεται η απεργία.`,
-        'Η Πύλη του Ηλυσίου ανοίγει: κάποιοι απεργοσπάστες έφτιαξαν πλαστές κάρτες μέλους. Έλεγξε τα χαρτιά τους με το μητρώο του Σωματείου και ποντάρισε ό,τι τολμάς: όσο μεγαλύτερο το ποντάρισμα, τόσο μεγαλύτερο το κέρδος.',
+        'Βρυκόλακες, θεοί του Ολύμπου, Καλικάντζαροι και ο Άγιος Βασίλης μαζεύτηκαν στην Αθήνα για να μαζέψουν χιόνι. Στήσε το Haven σου και διάλεξε ποιους θα αφήσεις να μείνουν μαζί. Προσοχή: ο Βρυκόλακας και ο Λυκάνθρωπος δεν μένουν ποτέ στο ίδιο σπίτι.',
         'Φήμες λένε ότι στο Ηλύσιο του Κίωνα Φραγκαή θα πάει και η Γαριφαλιά Καληφώνη. Όχι η Κασσιφώνη. Άλλη Καληφώνη, άλλος άνθρωπος, και όποιος τις μπερδέψει θα το μάθει.',
         `Σωματείο Helpers: ${k.members} μέλη από ${k.players} παίκτες (${pct(k.share)}). Στο 25% η απεργία πληρώνει ${pct(game.STRIKE_TIERS[0].pay)}, στο 50% ${pct(game.STRIKE_TIERS[1].pay)}, στο 75% ${pct(game.STRIKE_TIERS[2].pay)}.`,
         ...feed.lines,
       ] : Date.now() < k.until_ms ? [
         `ΑΠΕΡΓΙΑ! Οι Helpers κατέβηκαν στο Ηλύσιο του Κίωνα Φραγκαή και δεν δουλεύει κανείς. Αποζημίωση απεργίας: ${pct(k.pay)} της παραγωγής. Κλικ και κάλαντα δουλεύουν κανονικά.`,
-        'Στην Πύλη του Ηλυσίου η ουρά μεγαλώνει. Ο θυρωρός που αφήνει απεργοσπάστη να μπει πληρώνει. Ο θυρωρός που διώχνει μέλος του Σωματείου, επίσης.',
+        'Στα Haven της πόλης οι ένοικοι απεργούν μαζί με τους Helpers, και με όλη την πόλη μέσα σπάνε πράγματα μιάμιση φορά πιο γρήγορα. Οι επισκευές περιμένουν το τέλος της απεργίας.',
         'Έκτακτο από την Ομοσπονδία Helpers: «Το χιόνι θα το μαζέψει όποιος έχει μπράτσα.» Στο Ηλύσιο σερβίρεται ήδη το πρώτο κρασί.',
         ...feed.lines,
       ] : ['Η απεργία των Helpers τελείωσε και οι Helpers γύρισαν στις δουλειές τους. Το Σωματείο μοιράζει το ταμείο στα μέλη του.', ...feed.lines];
@@ -1434,12 +1451,12 @@ module.exports = async function (fastify, opts) {
   fastify.post('/api/admin/snow/strike', adminOnly, async (req, reply) => {
     const b = req.body || {};
     if (b.clear === true) { await setSetting('snow_strike', ''); strikeCache.at = 0; return { strike: null }; }
-    const times = { open_ms: b.open_ms, from_ms: b.from_ms, until_ms: b.until_ms };
-    if (!Object.values(times).every(Number.isInteger) || !(times.open_ms < times.from_ms && times.from_ms < times.until_ms)) {
-      return reply.code(400).send({ error: 'Times must run in order: union opens, strike starts, strike ends.' });
+    const times = { open_ms: b.open_ms, from_ms: b.from_ms, until_ms: b.until_ms, close_ms: b.close_ms ?? b.until_ms };
+    if (!Object.values(times).every(Number.isInteger) || !(times.open_ms < times.from_ms && times.from_ms < times.until_ms && times.until_ms <= times.close_ms)) {
+      return reply.code(400).send({ error: 'Times must run in order: union opens, strike starts, strike ends, games close.' });
     }
     if (times.until_ms - times.from_ms > 48 * 3600e3) return reply.code(400).send({ error: 'A strike lasts at most 48 hours.' });
-    if (times.until_ms > game.seasonEnd(game.seasonKey()).getTime()) return reply.code(400).send({ error: 'The strike must end before the season does.' });
+    if (times.close_ms > game.seasonEnd(game.seasonKey()).getTime()) return reply.code(400).send({ error: 'The games must close before the season does.' });
     const old = game.parseStrike(await getSetting('snow_strike', ''));
     await setSetting('snow_strike', JSON.stringify({ id: old?.id || `strike-${Date.now()}`, ...times }));
     strikeCache.at = 0;
@@ -1531,7 +1548,7 @@ module.exports = async function (fastify, opts) {
       s.balance -= amount;
       s.stats.gift_ms = now;
       game.bump(s, 'gifts');
-      s.log('gift', to, amount);
+      s.log(secret ? 'gift_secret' : 'gift', to, amount); // a secret admirer never reaches the news bar ("X sent someone snow" would name them)
       await conn.query(
         'INSERT INTO snow_gifts (season, from_char, to_char, amount, landed, secret, note, at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         [req.snow.season, req.snow.charId, to, amount, landed, secret ? 1 : 0, note || null, utc(now)]
@@ -1571,7 +1588,7 @@ module.exports = async function (fastify, opts) {
     const [clans] = await pool.query(
       `SELECT c.clan, SUM(g.total) AS total, COUNT(*) AS players
          FROM snow_game g JOIN ${game.CHARS_SQL} c ON c.id = g.character_id
-        WHERE g.season = ? AND g.total > 0 AND ${game.activeSql()} AND c.clan IS NOT NULL AND c.clan <> ''
+        WHERE g.season = ? AND g.total > 0 AND ${game.scoredSql()} AND c.clan IS NOT NULL AND c.clan <> ''
         GROUP BY c.clan ORDER BY total DESC`,
       [req.snow.season]
     );

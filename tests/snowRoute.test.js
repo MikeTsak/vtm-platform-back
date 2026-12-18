@@ -31,29 +31,36 @@ beforeAll(async () => {
 afterAll(async () => { await setSetting('snow_enabled', 'false'); await app.close(); await teardownTestDatabase(); });
 
 describe('snow game routes', () => {
-  it('needs snow on and a character, and starts locked', async () => {
+  it('needs snow on and a character, and starts unlocked with the starter gift', async () => {
     expect((await call(nochar, 'GET', '/api/snow/me')).statusCode).toBe(403);
     await setSetting('snow_enabled', 'false');
     expect((await call(alice, 'GET', '/api/snow/me')).statusCode).toBe(403);
     await setSetting('snow_enabled', 'true');
     const me = (await call(alice, 'GET', '/api/snow/me')).json();
-    expect(me).toMatchObject({ balance: 0, tool: 0, unlocked: false, per_sec: 0, per_click: 1 });
-    expect((await call(alice, 'POST', '/api/snow/click', { count: 5 })).statusCode).toBe(403);
+    expect(me).toMatchObject({ balance: g.STARTER_GIFT, total: g.STARTER_GIFT, tool: 0, unlocked: true, per_sec: 0, per_click: 1 }); // everyone plays (12-17)
+    expect((await call(alice, 'GET', '/api/snow/me')).json().balance).toBe(g.STARTER_GIFT); // the gift comes once
   });
 
-  it("a dead character's save moves to the player's next character", async () => {
+  it("after a death the new character plays the old save under the old name and clan", async () => {
     const pl = await registerUser(app);
-    const [c1] = await pool.query("INSERT INTO characters (user_id, name, clan, sheet, is_hidden) VALUES (?, 'Old One', 'Brujah', '{}', 1)", [pl.user.id]);
+    const [c1] = await pool.query("INSERT INTO characters (user_id, name, clan, sheet) VALUES (?, 'Old One', 'Gangrel', '{}')", [pl.user.id]);
     await call(pl, 'POST', '/api/snow/golden');
-    const before = (await call(pl, 'GET', '/api/snow/me')).json();
-    expect(before.unlocked).toBe(true);
+    await pool.query('UPDATE snow_game SET balance = 500, total = 900 WHERE character_id = ?', [c1.insertId]);
     // retire it the way characterRetirement.js does, then make the new character
     await pool.query('UPDATE characters SET user_id = NULL, retired_user_id = ?, is_deceased = 1 WHERE id = ?', [pl.user.id, c1.insertId]);
-    const [c2] = await pool.query("INSERT INTO characters (user_id, name, clan, sheet, is_hidden) VALUES (?, 'New One', 'Brujah', '{}', 1)", [pl.user.id]);
+    const clanTotal = async () => (await call(alice, 'GET', '/api/snow/court')).json().clans.find((c) => c.clan === 'Gangrel')?.total;
+    expect(await clanTotal()).toBe(900); // waiting for the reroll: the frozen save still counts
+    const [c2] = await pool.query("INSERT INTO characters (user_id, name, clan, sheet) VALUES (?, 'New One', 'Nosferatu', '{}')", [pl.user.id]);
     const after = (await call(pl, 'GET', '/api/snow/me')).json();
-    expect(after).toMatchObject({ unlocked: true, balance: before.balance });
-    const [rows] = await pool.query('SELECT character_id FROM snow_game WHERE character_id IN (?, ?)', [c1.insertId, c2.insertId]);
-    expect(rows.map((r) => r.character_id)).toEqual([c2.insertId]);
+    expect(after).toMatchObject({ unlocked: true, total: 900 }); // plays the old save
+    expect(after.board.filter((b) => b.me).map((b) => b.name)).toEqual(['Old One']); // under the old name, once
+    expect(after.board.some((b) => b.name === 'New One')).toBe(false);
+    expect(await clanTotal()).toBe(900); // in the old clan, not counted twice
+    expect((await pool.query('SELECT 1 FROM snow_game WHERE character_id = ?', [c2.insertId]))[0]).toHaveLength(0); // the new character owns no save
+    // leave no trace: later tests count players and board rows
+    await pool.query('DELETE FROM snow_game WHERE character_id IN (?, ?)', [c1.insertId, c2.insertId]);
+    await pool.query('DELETE FROM snow_events WHERE character_id IN (?, ?)', [c1.insertId, c2.insertId]);
+    await pool.query('DELETE FROM snow_activity WHERE character_id IN (?, ?)', [c1.insertId, c2.insertId]);
   });
 
   it('an admin with no character gets an unranked practice save that cannot gift', async () => {
@@ -62,7 +69,7 @@ describe('snow game routes', () => {
     const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: admin.email, password: admin.password } });
     admin.cookie = login.cookies.map((c) => `${c.name}=${c.value}`).join('; ');
     const me = (await call(admin, 'GET', '/api/snow/me')).json();
-    expect(me).toMatchObject({ unlocked: false, hidden: true, practice: true });
+    expect(me).toMatchObject({ unlocked: true, hidden: true, practice: true });
     await call(admin, 'POST', '/api/snow/golden');
     const [[row]] = await pool.query('SELECT character_id FROM snow_game WHERE character_id = ?', [-admin.user.id]);
     expect(row).toBeTruthy();
@@ -98,10 +105,9 @@ describe('snow game routes', () => {
     await pool.query('DELETE FROM characters WHERE id IN (?)', [mine.map((c) => c.id)]);
   });
 
-  it('the first golden flake unlocks with a gift; the next is on cooldown', async () => {
+  it('golden flakes no longer unlock anything; just after the unlock they are on cooldown', async () => {
     const caught = (await call(alice, 'POST', '/api/snow/golden')).json();
-    expect(caught).toMatchObject({ unlocked: true, balance: g.STARTER_GIFT, golden: { kind: 'gift', amount: g.STARTER_GIFT } });
-    expect((await call(alice, 'POST', '/api/snow/golden')).json().golden.kind).toBe('none');
+    expect(caught).toMatchObject({ unlocked: true, balance: g.STARTER_GIFT, golden: { kind: 'none' } });
   });
 
   it('caps clicks by the server clock and pays a racing pair once', async () => {
@@ -132,7 +138,7 @@ describe('snow game routes', () => {
     // every action is logged with a time, clicks are summed per hour
     const [[ch]] = await pool.query('SELECT id FROM characters WHERE user_id = ?', [alice.user.id]);
     const [evs] = await pool.query('SELECT kind, ref, at_utc FROM snow_events WHERE character_id = ? ORDER BY id', [ch.id]);
-    expect(evs[0]).toMatchObject({ kind: 'unlock', ref: 'gift' });
+    expect(evs[0]).toMatchObject({ kind: 'unlock', ref: 'auto' });
     expect(evs.every((e) => e.at_utc)).toBe(true);
     const [[act]] = await pool.query('SELECT SUM(clicks) AS c, SUM(play_s) AS p FROM snow_activity WHERE character_id = ?', [ch.id]);
     expect(Number(act.c)).toBe(after.clicks);
@@ -280,6 +286,9 @@ describe('snow game routes', () => {
     await setRow(cara, 'g.balance = 100000');
     expect((await call(cara, 'POST', '/api/snow/gift', { to: b.id, amount: 1000, secret: true, note: '  Happy Christmas  ' })).statusCode).toBe(200);
     expect((await call(bob, 'GET', '/api/snow/me')).json().gifts).toEqual([{ from: null, landed: 900, note: 'Happy Christmas' }]); // comment trimmed, still anonymous
+    // ...and the news bar never says "Cara sent someone snow" (the timing would give her away)
+    const feed = (await call(bob, 'GET', '/api/snow/feed')).json().lines.join('\n');
+    expect(feed).not.toMatch(/Cara sent|Cara earned/);
   });
 
   it('Θύμιος (the ST Kikos admin) sends and receives gifts; other admins do neither', async () => {
@@ -363,6 +372,13 @@ describe('snow game routes', () => {
     expect(d).toMatchObject({ prestige: 4, blood: 14, tool: 1 });
     expect(d.helpers.find((h) => h.id === 'ghoul').owned).toBe(2);
     expect((await call(alice, 'POST', '/api/snow/perk', { id: 'nope' })).statusCode).toBe(400);
+    // a repeat perk can be bought again, each rank double the last
+    await setRow(alice, 'g.blood = 3000');
+    const r1 = (await call(alice, 'POST', '/api/snow/perk', { id: 'deep_blood' })).json();
+    expect(r1.blood).toBe(2000);
+    expect(r1.perks.find((x) => x.id === 'deep_blood')).toMatchObject({ rank: 1, cost: 2000 });
+    expect((await call(alice, 'POST', '/api/snow/perk', { id: 'deep_blood' })).json().blood).toBe(0);
+    expect((await call(alice, 'POST', '/api/snow/perk', { id: 'deep_blood' })).statusCode).toBe(409); // 4000 blood now
   });
 
   it('quintillions and beyond: huge totals save, settle and Diablerie without overflow', async () => {
@@ -389,7 +405,10 @@ describe('snow extras', () => {
     expect(secrets.length).toBe(g.SECRET_IDS.size);
     // the 8-hour away test above earned long_sleep; the rest stay masked
     expect(secrets.find((a) => a.id === 'long_sleep')).toMatchObject({ earned: true, name: 'Ύπνος του Δικαίου' });
-    for (const a of secrets.filter((x) => !x.earned)) expect(a).toEqual({ id: a.id, secret: true, name: '???', desc: 'A secret badge.', earned: false });
+    for (const a of secrets.filter((x) => !x.earned)) {
+      expect(a).toEqual({ id: expect.stringMatching(/^secret-\d+$/), secret: true, name: '???', desc: 'A secret badge.', earned: false });
+    }
+    expect(JSON.stringify(me)).not.toMatch(/night_owl|claws_only|kotes_13|carol_perfect/); // not even the ids
     expect(me.blood_bonus).toBeCloseTo(g.PRESTIGE_BONUS * (me.prestige + secrets.filter((a) => a.earned).length));
   });
 
@@ -546,78 +565,103 @@ describe("the Helpers' strike", () => {
   });
 });
 
-describe('Η Πύλη του Ηλυσίου (the strike puzzle)', () => {
-  const gr = require('../services/snowGate');
-  const open = (from = -1, to = 5) => setSetting('snow_strike', JSON.stringify({ id: 'strike-s', open_ms: Date.now() + from * 3600e3, from_ms: Date.now() + (from + 1) * 3600e3, until_ms: Date.now() + to * 3600e3 }));
+describe('The Haven (the weekend house)', () => {
+  const e = require('../services/snowElysium');
+  const strikeAt = (open, from, until, close) => setSetting('snow_strike', JSON.stringify({
+    id: 'strike-e', open_ms: Date.now() + open * 3600e3, from_ms: Date.now() + from * 3600e3, until_ms: Date.now() + until * 3600e3,
+    ...(close == null ? {} : { close_ms: Date.now() + close * 3600e3 }) }));
   const bank = (amount) => pool.query(
-    "UPDATE snow_game g JOIN characters c ON c.id = g.character_id SET g.balance = ?, g.total = ?, g.helpers = '{}', g.buff = NULL, g.buff_until_ms = NULL, g.halt_until_ms = NULL, g.stats = JSON_REMOVE(g.stats, '$.gate_hour') WHERE c.user_id = ?",
+    "UPDATE snow_game g JOIN characters c ON c.id = g.character_id SET g.balance = ?, g.total = ?, g.helpers = '{}', g.buff = NULL, g.buff_until_ms = NULL, g.halt_until_ms = NULL, g.stats = JSON_REMOVE(g.stats, '$.ely') WHERE c.user_id = ?",
     [amount, amount, alice.user.id]);
-  const rewind = (ms) => pool.query(
-    "UPDATE snow_game g JOIN characters c ON c.id = g.character_id SET g.stats = JSON_SET(g.stats, '$.gate_run.at', JSON_EXTRACT(g.stats, '$.gate_run.at') - ?) WHERE c.user_id = ?", [ms, alice.user.id]);
-  const seedOf = async () => {
-    const [[r]] = await pool.query("SELECT JSON_EXTRACT(g.stats, '$.gate_run.seed') AS seed FROM snow_game g JOIN characters c ON c.id = g.character_id WHERE c.user_id = ?", [alice.user.id]);
-    return Number(r.seed);
-  };
-  const rightAnswers = (tier, seed) => gr.build(tier, seed).queue.map((c) => (c.forged ? 'out' : 'in'));
+  const rewind = (hours) => pool.query(
+    "UPDATE snow_game g JOIN characters c ON c.id = g.character_id SET g.stats = JSON_SET(g.stats, '$.ely.at', JSON_EXTRACT(g.stats, '$.ely.at') - ?) WHERE c.user_id = ?", [hours * 3600e3, alice.user.id]);
+  const act = (body) => call(alice, 'POST', '/api/snow/ely', body);
+  let admin;
+  beforeAll(async () => {
+    admin = await registerUser(app);
+    await pool.query("UPDATE users SET role = 'admin' WHERE id = ?", [admin.user.id]);
+    const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: admin.email, password: admin.password } });
+    admin.cookie = login.cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+  });
   afterAll(async () => { await setSetting('snow_strike', ''); });
 
-  it('is closed until the union opens and after the strike', async () => {
-    await open(1, 5); // opens in an hour
-    expect((await call(alice, 'GET', '/api/snow/gate')).statusCode).toBe(404);
-    expect((await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 0 })).statusCode).toBe(404);
-    expect((await call(alice, 'GET', '/api/snow/me')).json().gate).toBeUndefined();
-    await open(-5, -1); // over
-    expect((await call(alice, 'GET', '/api/snow/gate')).statusCode).toBe(404);
+  it('stays secret until the union opens, and the admin sets a close after the strike', async () => {
+    await strikeAt(1, 2, 3);
+    expect((await call(alice, 'GET', '/api/snow/ely')).statusCode).toBe(404);
+    expect((await call(alice, 'GET', '/api/snow/me')).json().ely).toBeUndefined();
+    const t = Date.now();
+    expect((await call(admin, 'POST', '/api/admin/snow/strike', { open_ms: t, from_ms: t + 1000, until_ms: t + 2000, close_ms: t + 1500 })).statusCode).toBe(400);
   });
 
-  it('the stake leaves the balance; the queue never says who is forged; a clean round pays by the tier', async () => {
-    await open();
-    await bank(100000);
-    expect((await call(alice, 'GET', '/api/snow/me')).json().gate).toEqual({ open: true });
-    expect((await call(alice, 'GET', '/api/snow/gate')).json().tiers).toHaveLength(gr.TIERS.length);
-    const start = await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 2 }); // 10%
-    expect(start.statusCode).toBe(200);
-    const { run } = start.json();
-    expect(run).toMatchObject({ stake: 10000, total: 12 });
-    expect(JSON.stringify(run)).not.toMatch(/forged|flaw/);
-    expect(start.json().balance).toBe(90000);
-    await rewind(60000); // the round has really been played
-    const fin = await call(alice, 'POST', '/api/snow/gate', { action: 'finish', run: run.id, decisions: rightAnswers(2, await seedOf()) });
-    expect(fin.statusCode).toBe(200);
-    expect(fin.json().result).toMatchObject({ mistakes: 0, stake: 10000, payout: gr.payout(10000, 0, 2) });
-    expect(fin.json().balance).toBe(90000 + gr.payout(10000, 0, 2));
-    expect(fin.json().total).toBe(100000 + gr.payout(10000, 0, 2) - 10000);
-    expect((await call(alice, 'POST', '/api/snow/gate', { action: 'finish', run: run.id, decisions: [] })).statusCode).toBe(409); // once
-    const [[bet]] = await pool.query("SELECT game, stake, payout FROM snow_casino_bets WHERE game = 'gate' ORDER BY id DESC LIMIT 1");
-    expect(bet).toMatchObject({ game: 'gate', stake: 10000 });
+  it('found, hire, refuse a vampire beside a werewolf, build, collect, Haven and flaws: all against the balance', async () => {
+    await strikeAt(-1, 20, 29, 40);
+    await bank(1000000);
+    expect((await call(alice, 'GET', '/api/snow/me')).json().ely).toEqual({ open: true });
+    expect((await act({ action: 'admit', id: 'elf' })).statusCode).toBe(409); // no house yet
+    const f = await act({ action: 'found' }); // no size to pick: 5% of the balance, grown by the Haven rating
+    expect(f.statusCode).toBe(200);
+    expect(f.json().ely.house).toMatchObject({ S: 50000, haven: { lvl: 1 } });
+    expect(f.json().ely.house.rooms.map((r) => r.type)).toEqual(['dorm', 'hatch']);
+    expect(f.json().balance).toBe(1000000); // founding costs nothing by itself
+    const cat = (await call(alice, 'GET', '/api/snow/ely')).json();
+    expect(cat.types.watchmen.merit).toBe(true);
+    expect(cat.strike.pay).toBeGreaterThanOrEqual(0.5); // an empty union still leaves every Haven at the floor
+    expect(cat.creatures.find((c) => c.id === 'athena')).toMatchObject({ rank: expect.any(String), dots: { phys: expect.any(Number), soc: expect.any(Number), men: 5 } });
+    const a = await act({ action: 'admit', id: 'werewolf' });
+    expect(a.statusCode).toBe(200);
+    const fee = e.feeOf({ S: 50000 }, 'werewolf', false);
+    expect(a.json().balance).toBeCloseTo(1000000 - fee, -1);
+    expect(a.json().result.cost).toBe(fee);
+    expect(a.json().total).toBeGreaterThanOrEqual(1000000); // fees never come off the board
+    const v = await act({ action: 'admit', id: 'vrykolakas' });
+    expect(v.statusCode).toBe(409);
+    expect(v.json().error).toMatch(/Λυκάνθρωπος/);
+    expect((await act({ action: 'admit', id: 'minotaur' })).statusCode).toBe(200);
+    expect((await act({ action: 'evict', id: 'minotaur' })).statusCode).toBe(409); // bound
+    expect((await act({ action: 'assign', id: 'werewolf', room: null })).statusCode).toBe(200);
+    expect((await act({ action: 'build', type: 'dorm', f: 1, x: 0 })).statusCode).toBe(200);
+    expect((await act({ action: 'build', type: 'dorm', f: 7, x: 0 })).json().error).toMatch(/Haven/);
+    expect((await act({ action: 'build', type: 'nope', f: 1, x: 2 })).statusCode).toBe(409);
+    expect((await act({ action: 'haven' })).json().error).toMatch(/ένοικους/);
+    expect((await act({ action: 'bogus' })).statusCode).toBe(400);
+    // a flaw pays now, counted as cleared snow; buying it off costs half as much again
+    const before = (await call(alice, 'GET', '/api/snow/me')).json();
+    const fl = await act({ action: 'flaw', flaw: 'creepy', take: true });
+    expect(fl.statusCode).toBe(200);
+    expect(fl.json().balance).toBeCloseTo(before.balance + 600, -1);
+    expect(fl.json().total).toBeCloseTo(before.total + 600, -1);
+    expect((await act({ action: 'flaw', flaw: 'creepy', take: false })).json().balance).toBeCloseTo(before.balance - 300, -1);
+    // three hours pass: the hatch fills with snow (no power, no fuel); a tap pays it to the balance
+    await rewind(3);
+    const house = (await call(alice, 'GET', '/api/snow/ely')).json().house;
+    const hatch = house.rooms.find((r) => r.type === 'hatch');
+    expect(hatch.stock).toBeGreaterThan(0);
+    const c = await act({ action: 'collect', room: hatch.id });
+    expect(c.statusCode).toBe(200);
+    expect(c.json().result.snow).toBeGreaterThan(0);
+    expect((await act({ action: 'found' })).statusCode).toBe(409); // one house
+    const [kinds] = await pool.query("SELECT kind FROM snow_events WHERE kind LIKE 'ely%' ORDER BY id");
+    expect(kinds.map((r) => r.kind)).toEqual(expect.arrayContaining(['ely_found', 'ely_in', 'ely_build', 'ely_flaw']));
+    expect(kinds.map((r) => r.kind)).not.toContain('ely_collect'); // taps aren't logged
+    expect(kinds.map((r) => r.kind)).toEqual(expect.arrayContaining(['ely_buyoff', 'ely_move']));
+    const [[row]] = await pool.query("SELECT JSON_EXTRACT(g.stats, '$.ely.ev') AS ev FROM snow_game g JOIN characters c ON c.id = g.character_id WHERE c.user_id = ?", [alice.user.id]);
+    expect(row.ev).toBeNull(); // moments go to snow_events, never into the save
+    // Admin > Snow > Haven: this weekend's houses in cards
+    const st = await call(admin, 'GET', '/api/admin/snow/haven/stats');
+    expect(st.statusCode).toBe(200);
+    expect(st.json().players).toBe(1);
+    const cards = st.json().sections.flatMap((s) => s.cards.map((c) => c.id));
+    expect(cards).toEqual(expect.arrayContaining(['snow.h.spent', 'snow.h.f.found', 'snow.h.f.in', 'snow.h.a.spender']));
+    expect((await call(alice, 'GET', '/api/admin/snow/haven/stats')).statusCode).toBe(403);
   });
 
-  it('wrong answers are shown with their reason; a too-quick report is wrong; an abandoned round is a lost stake', async () => {
-    await bank(100000);
-    const { run } = (await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 1 })).json(); // 5%
-    await rewind(60000);
-    const flipped = rightAnswers(1, await seedOf()).map((d, i) => (i === 0 ? (d === 'in' ? 'out' : 'in') : d));
-    const one = (await call(alice, 'POST', '/api/snow/gate', { action: 'finish', run: run.id, decisions: flipped })).json().result;
-    expect(one.mistakes).toBe(1);
-    expect(one.wrong[0]).toMatchObject({ i: 0, reason: expect.any(String) });
-    await bank(100000);
-    const quick = (await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 0 })).json().run; // no time has passed
-    const r = await call(alice, 'POST', '/api/snow/gate', { action: 'finish', run: quick.id, decisions: rightAnswers(0, await seedOf()) });
-    expect(r.json().result.mistakes).toBe(quick.total);
-    await bank(100000);
-    await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 1 }); // 5000 staked, never finished
-    const again = await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 0 });
-    expect(again.json().total).toBeLessThan(100000); // the first stake was lost against the total too
-  });
-
-  it('refuses a stake below the minimum, and a thirteenth round in an hour', async () => {
-    await bank(500); // 1% = 5
-    expect((await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 0 })).statusCode).toBe(409);
-    await bank(10000000);
-    await pool.query(
-      "UPDATE snow_game g JOIN characters c ON c.id = g.character_id SET g.stats = JSON_SET(g.stats, '$.gate_hour', JSON_OBJECT('h', ?, 'n', ?)) WHERE c.user_id = ?",
-      [new Date().toISOString().slice(0, 13), gr.ROUNDS_PER_HOUR, alice.user.id]);
-    expect((await call(alice, 'POST', '/api/snow/gate', { action: 'start', tier: 0 })).statusCode).toBe(429);
+  it('after the close the house stops, stays visible, and takes no more actions', async () => {
+    await strikeAt(-5, -4, -3, -1);
+    const r = await call(alice, 'GET', '/api/snow/ely');
+    expect(r.statusCode).toBe(200);
+    expect(r.json().open).toBe(false);
+    expect((await call(alice, 'GET', '/api/snow/me')).json().ely).toEqual({ open: false });
+    expect((await act({ action: 'admit', id: 'elf' })).statusCode).toBe(404);
   });
 });
 

@@ -3,6 +3,7 @@
 // Storyteller character administration: roster, ghouls, edit, delete.
 
 const { parseSheet } = require('../utils/sheet');
+const { validateSheetDates } = require('../utils/sheetDates');
 const { attachFeeding } = require('../services/ghoulFeeding');
 const { ghoulTrackers } = require('../services/ghoulTrackers');
 const { retireCharacter, restoreCharacter } = require('../services/characterRetirement');
@@ -144,6 +145,8 @@ module.exports = async function (fastify, opts) {
     if (sheet !== undefined) {
       try {
         const obj = (typeof sheet === 'string') ? JSON.parse(sheet) : sheet;
+        const dateErr = validateSheetDates(obj, 'character');
+        if (dateErr) return reply.status(400).send({ error: dateErr });
         jsonStr = JSON.stringify(obj ?? {});
       } catch {
         return reply.status(400).send({ error: 'sheet must be valid JSON (object or stringified object)' });
@@ -166,6 +169,8 @@ module.exports = async function (fastify, opts) {
         const merged = { ...parseSheet(row.sheet), ...sheetPatch };
         // Keys the editor removed (a patch can't express a delete; null is a real value).
         if (Array.isArray(sheetUnset)) for (const k of sheetUnset) if (typeof k === 'string' && !(k in sheetPatch)) delete merged[k];
+        const dateErr = validateSheetDates(merged, 'character');
+        if (dateErr) { await conn.rollback(); return reply.status(400).send({ error: dateErr }); }
         jsonStr = JSON.stringify(merged);
         fields.push('sheet=?'); vals.push(jsonStr);
       }

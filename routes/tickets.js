@@ -470,19 +470,24 @@ module.exports = async function (fastify, opts) {
     } catch (e) { return fail(reply, e); }
   });
 
-  // door scanner: one code in, a verdict out. Always 200 so the scanner shows the verdict, not a network error.
+  // Door scanner: one code in, a verdict out. Always 200 so the scanner shows the verdict, not a network error.
+  // ticket_event_id (optional): the night being checked; a valid ticket for another night is refused, not marked.
   fastify.post('/api/admin/tickets/checkin', admin, async (req, reply) => {
     try {
       const code = String(req.body?.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
       const [[t]] = await pool.query(
-        `SELECT t.id, t.checked_in_at, o.status, o.name, tt.name AS type_name FROM tickets t
-         JOIN ticket_orders o ON o.id = t.order_id JOIN ticket_types tt ON tt.id = t.ticket_type_id WHERE t.code = ?`, [code]);
-      if (!t) return { result: 'unknown' };
-      const who = { name: t.name, type: t.type_name };
-      if (t.status !== 'paid') return { result: 'void', ...who };
-      if (t.checked_in_at) return { result: 'already', at: t.checked_in_at, ...who };
+        `SELECT t.id, t.order_id, t.checked_in_at, o.status, o.name, o.ticket_event_id, tt.name AS type_name,
+                (SELECT COUNT(*) FROM tickets x WHERE x.order_id = t.order_id) AS party,
+                (SELECT COUNT(*) FROM tickets x WHERE x.order_id = t.order_id AND x.checked_in_at IS NOT NULL) AS party_in
+         FROM tickets t JOIN ticket_orders o ON o.id = t.order_id JOIN ticket_types tt ON tt.id = t.ticket_type_id WHERE t.code = ?`, [code]);
+      if (!t) return { result: 'unknown', code };
+      const who = { code, name: t.name, type: t.type_name, order_id: t.order_id, party: t.party };
+      if (t.status !== 'paid') return { result: 'void', ...who, party_in: t.party_in };
+      const night = Number(req.body?.ticket_event_id) || null;
+      if (night && night !== t.ticket_event_id) return { result: 'wrong_night', ...who, party_in: t.party_in };
+      if (t.checked_in_at) return { result: 'already', at: t.checked_in_at, ...who, party_in: t.party_in };
       const [r] = await pool.query('UPDATE tickets SET checked_in_at = NOW(), checked_in_by = ? WHERE id = ? AND checked_in_at IS NULL', [req.user.id, t.id]);
-      return r.affectedRows ? { result: 'ok', ...who } : { result: 'already', ...who }; // two scanners, one ticket
+      return r.affectedRows ? { result: 'ok', ...who, party_in: t.party_in + 1 } : { result: 'already', ...who, party_in: t.party_in }; // two scanners, one ticket
     } catch (e) { return fail(reply, e); }
   });
 };
