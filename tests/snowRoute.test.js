@@ -646,13 +646,15 @@ describe('The Haven (the weekend house)', () => {
     expect(kinds.map((r) => r.kind)).toEqual(expect.arrayContaining(['ely_buyoff', 'ely_move']));
     const [[row]] = await pool.query("SELECT JSON_EXTRACT(g.stats, '$.ely.ev') AS ev FROM snow_game g JOIN characters c ON c.id = g.character_id WHERE c.user_id = ?", [alice.user.id]);
     expect(row.ev).toBeNull(); // moments go to snow_events, never into the save
-    // Admin > Snow > Haven: this weekend's houses in cards
-    const st = await call(admin, 'GET', '/api/admin/snow/haven/stats');
+    // Admin > Snow: the Haven's sections come right after Mike's Casino, admins only
+    const st = await call(admin, 'GET', '/api/admin/snow/stats');
     expect(st.statusCode).toBe(200);
-    expect(st.json().players).toBe(1);
+    const ids = st.json().sections.map((s) => s.id);
+    expect(ids).toContain('haven');
+    if (ids.includes('casino')) expect(ids.indexOf('haven')).toBe(ids.indexOf('casino') + 1);
     const cards = st.json().sections.flatMap((s) => s.cards.map((c) => c.id));
     expect(cards).toEqual(expect.arrayContaining(['snow.h.spent', 'snow.h.f.found', 'snow.h.f.in', 'snow.h.a.spender']));
-    expect((await call(alice, 'GET', '/api/admin/snow/haven/stats')).statusCode).toBe(403);
+    expect((await call(alice, 'GET', '/api/admin/snow/stats')).statusCode).toBe(403);
   });
 
   it('after the close the house stops, stays visible, and takes no more actions', async () => {

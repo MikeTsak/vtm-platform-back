@@ -144,6 +144,9 @@ async function buildSnowStats(pool, now = new Date(), opts = {}) {
   const casino = await casinoCards(pool, season, byId, award);
   // Κάλαντα (migration 0101): every song started, at every door
   const kalanda = await carolCards(pool, season, byId, award, opts.doors || [], WHEN);
+  // The Haven weekend (services/snowHavenStats.js), this weekend's houses only
+  const { buildHavenStats } = require('./snowHavenStats'); // here, not at the top: it requires this file
+  const haven = (await buildHavenStats(pool, now, opts.strikeId || null)).sections;
 
   const sections = [
     section('season', `Χειμώνας ${season}`, 'fa-moon', [
@@ -210,6 +213,7 @@ async function buildSnowStats(pool, now = new Date(), opts = {}) {
       list('snow.badges', 'Rarest badges anyone has', badgeRows),
     ]),
     casino,
+    ...haven,
     kalanda,
   ].filter((sec) => sec?.cards.length);
 

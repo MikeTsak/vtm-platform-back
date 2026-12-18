@@ -20,7 +20,6 @@ const { bannerEmitter } = require('../services/banner');
 const game = require('../services/snowGame');
 const { isAdmin } = require('../services/guards');
 const { buildSnowStats } = require('../services/snowStats');
-const { buildHavenStats } = require('../services/snowHavenStats');
 const { buildFeed } = require('../services/snowFeed');
 const casino = require('../services/snowCasino');
 const poker = require('../services/snowPoker');
@@ -41,14 +40,8 @@ module.exports = async function (fastify, opts) {
   fastify.get('/api/admin/snow/stats', { preHandler: [authRequired, requireAdmin] }, async () => ({
     enabled: (await getSetting('snow_enabled', 'false')) === 'true',
     season_open: game.seasonOpen(),
-    ...(await buildSnowStats(pool, new Date(), { doors: await carolHosts() })), // the Κάλαντα doors: hidden hosts never show
+    ...(await buildSnowStats(pool, new Date(), { doors: await carolHosts(), strikeId: game.parseStrike(await getSetting('snow_strike', ''))?.id })), // the Κάλαντα doors: hidden hosts never show; the Haven: this weekend's houses
   }));
-
-  // Admin > Snow > Haven: the Haven weekend in stat cards (services/snowHavenStats.js), this weekend's houses only.
-  fastify.get('/api/admin/snow/haven/stats', { preHandler: [authRequired, requireAdmin] }, async () => {
-    const strike = game.parseStrike(await getSetting('snow_strike', ''));
-    return buildHavenStats(pool, new Date(), strike?.id || null);
-  });
 
   const gate = async (req, reply) => {
     if (!game.seasonOpen()) return reply.code(403).send({ error: 'The snow season is over. See you in December.' });

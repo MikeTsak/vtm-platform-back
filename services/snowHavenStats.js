@@ -1,5 +1,5 @@
-// services/snowHavenStats.js — Admin > Snow > Haven: the Haven weekend in stat cards, like the
-// casino's. Two sources: each player's house (snow_game.stats.ely: spent, earned, the st counters,
+// services/snowHavenStats.js — the Haven weekend in stat cards, shown on Admin > Snow right after
+// Mike's Casino (buildSnowStats appends these sections). Two sources: each player's house (snow_game.stats.ely: spent, earned, the st counters,
 // who lives there) and every Haven moment in snow_events ('ely_*': actions from routes/snow.js,
 // beefs / friendships / pairs / families / full house / incidents / leavers / dots from
 // snowElysium note(), with the game time they happened). Visible active characters only.
@@ -94,6 +94,7 @@ async function buildHavenStats(pool, now = new Date(), strikeId = null) {
   const mapBars = (m, label, max = 15) => [...m].sort((a, b) => b[1] - a[1]).slice(0, max).map(([k, v]) => ({ label: label(k), value: v }));
   const sum = (k) => players.reduce((a, p) => a + p[k], 0);
   for (const p of players) p.net = p.earned + p.collected - p.spent;
+  if (!players.length) return { season, players: 0, sections: [] };
 
   const sections = [
     section('haven', 'Το Haven', 'fa-house-chimney', [
@@ -111,7 +112,7 @@ async function buildHavenStats(pool, now = new Date(), strikeId = null) {
         { label: 'Μαζεμένο χιόνι', value: big(sum('collected')) },
       ]),
     ]),
-    section('haven.firsts', 'Οι πρώτοι', 'fa-rocket', [
+    section('haven.firsts', 'Haven: Οι πρώτοι', 'fa-rocket', [
       first('snow.h.f.found', 'Το πρώτο Haven', 'fa-house-chimney', 'ely_found', () => 'άνοιξε πρώτο'),
       first('snow.h.f.build', 'Το πρώτο δωμάτιο', 'fa-hammer', 'ely_build', (f) => roomName(f.ref)),
       first('snow.h.f.in', 'Ο πρώτος ένοικος', 'fa-door-open', 'ely_in', (f) => `${who(f.ref)} μπήκε πρώτος`),
@@ -132,7 +133,7 @@ async function buildHavenStats(pool, now = new Date(), strikeId = null) {
       list('snow.h.f.sets', 'Πρώτος σε κάθε οικογένεια', firstsOf('ely_set', setName)),
       list('snow.h.f.res', 'Πρώτος που έβαλε μέσα τον καθένα', firstsOf('ely_in', who).slice(0, 40)),
     ]),
-    section('haven.money', 'Τα λεφτά', 'fa-coins', [
+    section('haven.money', 'Haven: Τα λεφτά', 'fa-coins', [
       award('snow.h.a.spender', 'Τα έκαψε όλα', 'fa-fire', ranked('spent'), (n) => `${big(n)} χιόνι στο Haven`),
       award('snow.h.a.saver', 'Ο πιο τσιγκούνης', 'fa-piggy-bank', ranked('spent', -1), (n) => `μόνο ${big(n)}`),
       award('snow.h.a.earner', 'Το Haven τον πλήρωσε', 'fa-sack-dollar', ranked('collected'), (n) => `${big(n)} χιόνι μαζεμένο`),
@@ -143,7 +144,7 @@ async function buildHavenStats(pool, now = new Date(), strikeId = null) {
       bars('snow.h.spent', 'Ποιος χάλασε τα περισσότερα', barsOf('spent'), 'snow'),
       bars('snow.h.collected', 'Ποιος μάζεψε τα περισσότερα', barsOf('collected'), 'snow'),
     ]),
-    section('haven.people', 'Οι ένοικοι', 'fa-users', [
+    section('haven.people', 'Haven: Οι ένοικοι', 'fa-users', [
       award('snow.h.a.peak', 'Το μεγαλύτερο σπίτι', 'fa-house', ranked('peak'), (n) => `${num(n)} ένοικοι μαζί`),
       award('snow.h.a.met', 'Συλλέκτης', 'fa-book', ranked('met'), (n) => `${num(n)} διαφορετικοί ένοικοι`),
       award('snow.h.a.beefs', 'Σπίτι με φασαρία', 'fa-hand-fist', ranked('beefs'), (n) => `${num(n)} καβγάδες`),
@@ -159,7 +160,7 @@ async function buildHavenStats(pool, now = new Date(), strikeId = null) {
       list('snow.h.sets', 'Οικογένειες που έκλεισαν', ely.SETS.map((x) => ({ x, n: players.filter((p) => p.sets.includes(x.id)).length }))
         .filter((e) => e.n).sort((a, b) => b.n - a.n).map((e) => ({ name: e.x.name, value: `${e.n} ${e.n === 1 ? 'Haven' : 'Havens'}` }))),
     ]),
-    section('haven.rooms', 'Τα δωμάτια', 'fa-building', [
+    section('haven.rooms', 'Haven: Τα δωμάτια', 'fa-building', [
       award('snow.h.a.builder', 'Ο εργολάβος', 'fa-hammer', ranked('built'), (n) => `${num(n)} δωμάτια`),
       award('snow.h.a.upgrades', 'Αναβαθμίσεις παντού', 'fa-arrow-up', ranked('upgrades'), (n) => `${num(n)} αναβαθμίσεις`),
       award('snow.h.a.merges', 'Γκρέμισε τους τοίχους', 'fa-object-group', ranked('merges'), (n) => `${num(n)} ενώσεις`),

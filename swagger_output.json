@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Erebus Portal API",
-    "version": "1.0.363",
+    "version": "1.0.364",
     "description": "API documentation for the Vampire: The Masquerade RPG portal."
   },
   "servers": [
@@ -2409,16 +2409,6 @@
       }
     },
     "/api/admin/snow/stats": {
-      "get": {
-        "description": "",
-        "responses": {
-          "default": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/api/admin/snow/haven/stats": {
       "get": {
         "description": "",
         "responses": {
