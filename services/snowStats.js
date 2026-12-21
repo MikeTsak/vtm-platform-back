@@ -324,8 +324,10 @@ async function marketCards(pool, season, byId, award) {
   if (!rows.length) return null;
   // bankruptcies live in the market's own state (one has no row of its own when nobody held the company)
   const [[mrow]] = await pool.query('SELECT state FROM snow_market WHERE season = ?', [season]);
-  let busts = [];
-  try { busts = (mrow ? JSON.parse(mrow.state).busts : null) || []; } catch { busts = []; }
+  let state = {};
+  try { state = mrow ? JSON.parse(mrow.state) : {}; } catch { state = {}; }
+  const busts = state.busts || [], events = state.events || [];
+  const crashes = events.filter((e) => !e.t);
   const per = new Map();
   const me = (id) => { const p = byId.get(id); if (!p) return null; if (!per.has(id)) per.set(id, { c: p.c, vol: 0, net: 0, trades: 0, gifts: 0, divs: 0, followers: 0, lent: 0, insured: 0, wiped: 0 }); return per.get(id); };
   const tick = new Map();
@@ -358,6 +360,9 @@ async function marketCards(pool, season, byId, award) {
       { label: 'Bonds bought', value: num(bonds) },
       { label: 'Insurance policies', value: num(policies) },
       { label: 'Bankruptcies', value: num(busts.length) },
+      { label: 'Company headlines', value: num(events.length - crashes.length), sub: `${num(events.filter((e) => e.t && e.pct > 0).length)} up, ${num(events.filter((e) => e.t && e.pct < 0).length)} down` },
+      { label: 'Crashes and rallies', value: num(crashes.length), sub: `${num(crashes.filter((e) => e.pct < 0).length)} crashes` },
+      { label: 'ΑΑΔΕ took (5% of everything)', value: big(state.aade || 0) },
     ]),
     award('snow.market.a.wolf', 'The Wolf of Σοφοκλέους', 'fa-crown', rank('net'), (n) => `up ${big(n)} on the board`),
     award('snow.market.a.crash', 'Bought high, sold low', 'fa-arrow-trend-down', rank('net', -1), (n) => `down ${big(-n)}`),

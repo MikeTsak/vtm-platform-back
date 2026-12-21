@@ -231,6 +231,7 @@ function tick(m, now, sig = {}, _unused = null, rnd = Math.random) {
       const up = c2 < 0.5;
       const size = CRASH_MIN + (CRASH_MAX - CRASH_MIN) * (up ? c2 / 0.5 : (c2 - 0.5) / 0.5);
       for (const st of live(m)) jump(st, ln(up ? 1 + size : 1 - size));
+      m.events = [...(m.events || []), { ms: at, t: null, pct: up ? size : -size }].slice(-2000);
       const pc = Math.round(size * 100);
       m.news = [{ ms: at, t: null, up, text: up ? `ΡΑΛΙ στο Χρηματιστήριο του Αγίου Κάιν: όλο το ταμπλό +${pc}%.` : `ΚΡΑΧ στο Χρηματιστήριο του Αγίου Κάιν: όλο το ταμπλό -${pc}%.` }, ...m.news].slice(0, NEWS_KEEP);
     }
@@ -242,6 +243,7 @@ function tick(m, now, sig = {}, _unused = null, rnd = Math.random) {
         const u = up ? e2 / 0.5 : (e2 - 0.5) / 0.5;
         const size = EVENT_MIN + (EVENT_MAX - EVENT_MIN) * u;
         jump(st, ln(up ? 1 + size : 1 - size));
+        m.events = [...(m.events || []), { ms: at, t: st.t, pct: up ? size : -size }].slice(-2000);
         const list = up ? EVENT_UP : EVENT_DOWN;
         const what = list[Math.floor(u * 997) % list.length];
         m.news = [{ ms: at, t: st.t, up, text: `${st.name} (${st.t}) ${up ? '+' : '-'}${Math.round(size * 100)}%: ${what}` }, ...m.news].slice(0, NEWS_KEEP);

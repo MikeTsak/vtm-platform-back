@@ -105,6 +105,7 @@ describe('snow market rules', () => {
     expect(m.stocks.SNOW.p).toBeCloseTo(100 * (1 + size), 6);
     expect(m.news[0].text).toMatch(/^ΡΑΛΙ.*\+19%/);
     expect(M.headlines(m, T0 + 120e3)[0]).toMatch(/^ΡΑΛΙ/);
+    expect(m.events).toEqual([{ ms: T0 + 60e3, t: null, pct: size }]); // kept for the stats page
     M.tick(m, T0 + 3 * 3600e3, {}, null, zero);
     expect(m.stocks.VENT.p).toBeCloseTo(100 * (1 + size), 6); // three hours on, still there
   });
