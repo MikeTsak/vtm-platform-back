@@ -27,6 +27,8 @@ const bjm = require('../services/snowBlackjack');
 const roulette = require('../services/snowRoulette');
 const carols = require('../services/snowCarols');
 const ely = require('../services/snowElysium');
+const mkt = require('../services/snowMarket');
+const { parseSheet } = require('../utils/sheet');
 const crypto = require('crypto');
 
 // SNOW_CACHE_MS (read per call) overrides the short per-process caches below; tests set 0.
@@ -377,7 +379,15 @@ module.exports = async function (fastify, opts) {
       casino: await casinoView(s, now),
       // Κάλαντα: only on a carol day, like the casino (nothing at all on other days)
       carols: (await carolDays()).includes(game.athens(now).date) ? { open: true } : undefined,
+      // the stock market: from its opening to the season's end (results after Christmas), nothing before
+      market: await marketTab(now),
+      gift_bonus: s.stats.tgift_on ? Number(s.stats.tgift) || 0 : 0,
     };
+  }
+
+  async function marketTab(now) {
+    const cfg = await marketCfg();
+    return mktVisible(cfg, now) ? { open: now < cfg.close_ms, close_ms: cfg.close_ms } : undefined;
   }
 
   const send = async (reply, ids, res, extra = {}) => {
@@ -390,6 +400,7 @@ module.exports = async function (fastify, opts) {
 
   fastify.get('/api/snow/me', pre, async (req, reply) => {
     await pokerSweep(req.snow.season).catch((e) => req.log.warn({ err: e }, 'poker sweep failed'));
+    await marketSweep(req.snow.season).catch((e) => req.log.warn({ err: e }, 'market sweep failed')); // Christmas: cash everyone out
     // Who sang carols at my haven (a treat paid there) since I last looked: names only, active players.
     const res = await withRow(req.snow, async (s, now, conn) => {
       if (req.snow.charId <= 0) return {};
@@ -1255,6 +1266,479 @@ module.exports = async function (fastify, opts) {
     return send(reply, req.snow, res, res.out?.run ? { run: res.out.run } : res.out?.result ? { result: res.out.result } : {});
   });
 
+  // ── Το Χρηματιστήριο του Αγίου Κάιν (services/snowMarket.js) ──
+  // Open from snow_market.open_ms (Admin > Snow); trading stops at close_ms (Christmas): Santa Caine
+  // delivers the Touchstone gifts and every position is cashed out (marketSweep), then the tab shows
+  // the results until the season ends. Nothing at all before it opens (404, no key in /me), like the casino.
+  // Lock order: the market row, then the player's (withRow opts.before), like the roulette.
+  let mktCfgCache = { at: 0, v: null };
+  async function marketCfg() {
+    if (Date.now() - mktCfgCache.at < cacheMs(5000)) return mktCfgCache.v;
+    let v = null;
+    try {
+      const x = JSON.parse((await getSetting('snow_market', '')) || 'null');
+      if (x && Number.isInteger(x.open_ms) && Number.isInteger(x.close_ms) && x.open_ms < x.close_ms) v = { open_ms: x.open_ms, close_ms: x.close_ms };
+    } catch { v = null; }
+    mktCfgCache = { at: Date.now(), v };
+    return v;
+  }
+  const mktVisible = (cfg, now) => !!cfg && now >= cfg.open_ms && game.seasonOpen(now);
+  const mktTrading = (cfg, now) => mktVisible(cfg, now) && now < cfg.close_ms;
+
+  // What moves the clan stocks: the game and the chronicle, by clan, active characters only.
+  // Read outside any transaction and shared for a minute (one set of queries per process per minute).
+  const CLAN_RX = {
+    Ventrue: /ventrue|βεντρού/i, Toreador: /toreador|τορεαντόρ/i, Tremere: /tremere|τρεμέρ/i, Nosferatu: /nosferatu|νοσφεράτου/i,
+    Gangrel: /gangrel|γκάνγκρελ/i, Brujah: /brujah|μπρούχα/i, Malkavian: /malkavian|μαλκάβιαν/i, Lasombra: /lasombra|λασόμπρα/i,
+    Hecata: /hecata/i, 'The Ministry': /ministry/i, 'Banu Haqim': /banu haqim/i, Ravnos: /ravnos/i, Salubri: /salubri/i,
+    Tzimisce: /tzimisce/i, Caitiff: /caitiff/i, 'Thin-blood': /thin-?blood/i,
+  };
+  let sigCache = { at: 0, p: null };
+  function marketSignals(season) {
+    if (sigCache.p && Date.now() - sigCache.at < cacheMs(60000)) return sigCache.p;
+    const p = computeSignals(season);
+    sigCache = { at: Date.now(), p };
+    p.catch(() => { sigCache = { at: 0, p: null }; });
+    return p;
+  }
+  async function computeSignals(season) {
+    const now = Date.now();
+    const ago = (h) => utc(now - h * 3600e3);
+    const hourFrom = (h) => utc(Math.floor((now - h * 3600e3) / 3600e3) * 3600e3);
+    const A = game.activeSql();
+    const C = game.CHARS_SQL;
+    const q = async (sql, args) => (await pool.query(sql, args))[0];
+    const [members, snow, xp, hunts, messy, casinoRows, carolRows, bal] = await Promise.all([
+      q(`SELECT c.clan, COUNT(*) AS n FROM ${C} c WHERE ${A} GROUP BY c.clan`),
+      q(`SELECT c.clan, SUM(a.snow) AS v FROM snow_activity a JOIN ${C} c ON c.id = a.character_id
+          WHERE a.season = ? AND a.hour_utc >= ? AND ${A} GROUP BY c.clan`, [season, hourFrom(2)]),
+      q(`SELECT c.clan, SUM(GREATEST(x.cost, 0)) AS v FROM xp_log x JOIN ${C} c ON c.id = x.character_id
+          WHERE x.created_at >= ? AND ${A} GROUP BY c.clan`, [ago(24)]),
+      q(`SELECT c.clan, SUM(f.outcome IN ('success', 'critical')) AS good, SUM(f.outcome = 'failure') AS bad,
+                SUM(f.outcome IN ('messy_critical', 'bestial_failure')) AS messy
+           FROM feedings f JOIN ${C} c ON c.id = f.character_id
+          WHERE f.status = 'resolved' AND COALESCE(f.resolved_at, f.created_at) >= ? AND ${A} GROUP BY c.clan`, [ago(24)]),
+      q(`SELECT c.clan, SUM(d.messy_crit = 1) + SUM(d.bestial_failure = 1) AS v FROM dice_rolls d JOIN ${C} c ON c.id = d.character_id
+          WHERE d.created_at >= ? AND COALESCE(d.is_hidden, 0) = 0 AND ${A} GROUP BY c.clan`, [ago(24)]),
+      q(`SELECT c.clan, SUM(b.net > 0) AS won, SUM(b.net < 0) AS lost FROM snow_casino_bets b JOIN ${C} c ON c.id = b.character_id
+          WHERE b.season = ? AND b.at_utc >= ? AND ${A} GROUP BY c.clan`, [season, ago(2)]),
+      q(`SELECT c.clan, COUNT(*) AS v FROM snow_carol_runs r JOIN ${C} c ON c.id = r.character_id
+          WHERE r.season = ? AND r.started_at >= ? AND ${A} GROUP BY c.clan`, [season, ago(2)]),
+      q(`SELECT g.character_id, g.balance,
+                COALESCE(SUM(IF(a.hour_utc >= ?, a.snow, 0)), 0) AS r1, COALESCE(SUM(IF(a.hour_utc < ?, a.snow, 0)), 0) AS r0
+           FROM snow_game g JOIN ${C} c ON c.id = g.character_id
+           LEFT JOIN snow_activity a ON a.season = g.season AND a.character_id = g.character_id AND a.hour_utc >= ? AND a.hour_utc < ?
+          WHERE g.season = ? AND ${A} GROUP BY g.character_id, g.balance`, [hourFrom(2), hourFrom(2), hourFrom(4), hourFrom(0), season]),
+    ]);
+    // public news, announcements and rumours of the last two days, mentions per clan
+    const [news, rumors] = await Promise.all([
+      q('SELECT title, subtitle, body FROM news_entries WHERE COALESCE(is_private, 0) = 0 AND COALESCE(published_at, created_at) >= ?', [ago(48)]),
+      q('SELECT title, body FROM rumors WHERE created_at >= ?', [ago(48)]),
+    ]);
+    const by = (rows, k = 'v') => Object.fromEntries(rows.map((r) => [r.clan, Number(r[k]) || 0]));
+    const mem = by(members, 'n');
+    const clans = Object.keys(mem);
+    const memAll = clans.reduce((a, c) => a + mem[c], 0) || 1;
+    const share = (vals) => {
+      const all = Object.values(vals).reduce((a, v) => a + v, 0);
+      return (clan) => (all > 0 ? Math.log(((vals[clan] || 0) / all + 0.02) / (mem[clan] / memAll + 0.02)) : 0);
+    };
+    const snowZ = share(by(snow));
+    const carolZ = share(by(carolRows));
+    const xpBy = by(xp);
+    const xpMean = clans.reduce((a, c) => a + (xpBy[c] || 0), 0) / memAll;
+    const huntBy = Object.fromEntries(hunts.map((r) => [r.clan, r]));
+    const messyBy = by(messy);
+    const casBy = Object.fromEntries(casinoRows.map((r) => [r.clan, r]));
+    const texts = [...news.map((n) => `${n.title} ${n.subtitle || ''} ${n.body || ''}`), ...rumors.map((r) => `${r.title} ${r.body || ''}`)];
+    const sig = {};
+    for (const clan of clans) {
+      const co = mkt.CLAN_CO[clan];
+      if (!co) continue;
+      const h = huntBy[clan] || {};
+      const cs = casBy[clan] || {};
+      const rx = CLAN_RX[clan];
+      // XP, hunts and messy criticals are private: in a clan of 1-2 active players they would show one
+      // player's play on the board, so they only move clans of 3 or more
+      const priv = mem[clan] >= 3;
+      sig[co.t] = {
+        snow: snowZ(clan),
+        carols: carolZ(clan),
+        xp: priv ? Math.log(((xpBy[clan] || 0) / mem[clan] + 1) / (xpMean + 1)) : 0,
+        hunt: priv ? ((Number(h.good) || 0) - 0.5 * (Number(h.bad) || 0)) / 2 : 0,
+        messy: priv ? -((Number(h.messy) || 0) + (messyBy[clan] || 0)) : 0,
+        casino: ((Number(cs.won) || 0) - (Number(cs.lost) || 0)) / 5,
+        news: rx ? Math.min(4, texts.filter((t) => rx.test(t)).length) / 2 : 0,
+      };
+    }
+    // the players' companies: their founder's snow of the last two hours against the two before. Against
+    // their own pace, not other players': against the median it measured rank, and a rich founder's
+    // company sat at the top of its range from the first minute (founding was a free +20%, review 12-21).
+    const pace = Object.fromEntries(bal.map((r) => [r.character_id, Math.log(((Number(r.r1) || 0) + 1) / ((Number(r.r0) || 0) + 1)) / 2]));
+    const founderZ = (c) => pace[c] || 0;
+    // the city's companies: this window against the one before (whole hours, so a pulse holds for the hour)
+    const [[city], [house], [kal], [blood], [press]] = await Promise.all([
+      q(`SELECT SUM(IF(hour_utc >= ?, snow, 0)) AS s1, SUM(IF(hour_utc < ?, snow, 0)) AS s0,
+                SUM(IF(hour_utc >= ?, play_s, 0)) AS p1, SUM(IF(hour_utc < ?, play_s, 0)) AS p0
+           FROM snow_activity WHERE season = ? AND hour_utc >= ? AND hour_utc < ?`,
+        [hourFrom(2), hourFrom(2), hourFrom(2), hourFrom(2), season, hourFrom(4), hourFrom(0)]),
+      q('SELECT -SUM(net) AS won, SUM(stake) AS staked FROM snow_casino_bets WHERE season = ? AND at_utc >= ?', [season, ago(2)]),
+      q('SELECT SUM(started_at >= ?) AS n1, SUM(started_at < ?) AS n0 FROM snow_carol_runs WHERE season = ? AND started_at >= ?', [ago(2), ago(2), season, ago(4)]),
+      q(`SELECT SUM(COALESCE(resolved_at, created_at) >= ?) AS n1, SUM(COALESCE(resolved_at, created_at) < ?) AS n0
+           FROM feedings WHERE status = 'resolved' AND COALESCE(resolved_at, created_at) >= ?`, [ago(24), ago(24), ago(48)]),
+      q(`SELECT (SELECT COUNT(*) FROM news_entries WHERE COALESCE(is_private, 0) = 0 AND COALESCE(published_at, created_at) >= ?)
+              + (SELECT COUNT(*) FROM rumors WHERE created_at >= ?) AS n1,
+                (SELECT COUNT(*) FROM news_entries WHERE COALESCE(is_private, 0) = 0 AND COALESCE(published_at, created_at) >= ? AND COALESCE(published_at, created_at) < ?)
+              + (SELECT COUNT(*) FROM rumors WHERE created_at >= ? AND created_at < ?) AS n0`, [ago(24), ago(24), ago(48), ago(24), ago(48), ago(24)]),
+    ]);
+    // today against yesterday, city-wide (never per player or clan): XP spent, messages, downtimes, boons, messy dice
+    const day = (sql, extra = []) => q(sql, [ago(24), ago(24), ago(48), ...extra]).then(([r]) => r || {});
+    const [xpDay, chatDay, mailDay, groupDay, dtDay, boonDay, messyDay] = await Promise.all([
+      day('SELECT SUM(IF(created_at >= ?, GREATEST(cost, 0), 0)) AS n1, SUM(IF(created_at < ?, GREATEST(cost, 0), 0)) AS n0 FROM xp_log WHERE created_at >= ?'),
+      day('SELECT SUM(created_at >= ?) AS n1, SUM(created_at < ?) AS n0 FROM chat_messages WHERE created_at >= ?'),
+      day('SELECT SUM(created_at >= ?) AS n1, SUM(created_at < ?) AS n0 FROM email_messages WHERE created_at >= ?'),
+      day('SELECT SUM(created_at >= ?) AS n1, SUM(created_at < ?) AS n0 FROM chat_group_messages WHERE created_at >= ?'),
+      day('SELECT SUM(created_at >= ?) AS n1, SUM(created_at < ?) AS n0 FROM downtimes WHERE created_at >= ?'),
+      day('SELECT SUM(created_at >= ?) AS n1, SUM(created_at < ?) AS n0 FROM boons WHERE created_at >= ?'),
+      day('SELECT SUM(created_at >= ?) AS n1, SUM(created_at < ?) AS n0 FROM dice_rolls WHERE created_at >= ? AND COALESCE(is_hidden, 0) = 0 AND (messy_crit = 1 OR bestial_failure = 1)'),
+    ]);
+    // golden snowflakes caught city-wide, the last two hours against the two before: shooting stars for the planetarium
+    const [[stars]] = await pool.query("SELECT SUM(at_utc >= ?) AS n1, SUM(at_utc < ?) AS n0 FROM snow_events WHERE season = ? AND kind = 'golden' AND at_utc >= ?", [ago(2), ago(2), season, ago(4)]);
+    const msgs = (k) => (Number(chatDay[k]) || 0) + (Number(mailDay[k]) || 0) + (Number(groupDay[k]) || 0);
+    const vs = (a, b) => Math.log(((Number(a) || 0) + 1) / ((Number(b) || 0) + 1));
+    const staked = Number(house?.staked) || 0;
+    const pulse = {
+      SNOW: vs(city?.s1, city?.s0),
+      KUMU: vs(city?.p1, city?.p0),
+      C777: staked > 0 ? 10 * (Number(house.won) || 0) / staked : 0, // the house's take, as a share of what was staked
+      ALTR: vs(kal?.n1, kal?.n0),
+      BLOD: vs(blood?.n1, blood?.n0),
+      EPKA: vs(press?.n1, press?.n0),
+      PYTH: vs(xpDay.n1, xpDay.n0),
+      SKNT: vs(msgs('n1'), msgs('n0')),
+      POST: vs(dtDay.n1, dtDay.n0),
+      BOON: vs(boonDay.n1, boonDay.n0),
+      KRNS: vs(stars?.n1, stars?.n0),
+      MASQ: -vs(messyDay.n1, messyDay.n0), // breaches of the Masquerade sink the insurer
+    };
+    for (const [t, z] of Object.entries(pulse)) sig[t] = { pulse: z };
+    return { sig, founderZ, clans };
+  }
+  // The live signals for every stock now on the board (the players' companies added).
+  const sigFor = (m, S) => {
+    const out = { ...S.sig };
+    for (const st of Object.values(m.stocks)) if (st.kind === 'co') out[st.t] = { founder: S.founderZ(st.founder) };
+    return out;
+  };
+
+  const loadMarket = (raw) => JSON.parse(raw);
+  async function lockMarket(conn, season, S) {
+    const read = async () => (await conn.query('SELECT state FROM snow_market WHERE season = ? FOR UPDATE', [season]))[0][0];
+    let row = await read();
+    if (!row) {
+      await conn.query('INSERT IGNORE INTO snow_market (season, state, updated_at) VALUES (?, ?, UTC_TIMESTAMP(3))',
+        [season, JSON.stringify(mkt.newMarket(S.clans, Date.now(), season))]);
+      row = await read();
+    }
+    const m = loadMarket(row.state);
+    return { m, seq0: m.seq, aade0: m.aade || 0 };
+  }
+  // Saves the market, and pays the ΑΑΔΕ's new cuts (5% of every transaction, counted in m.aade) into its account.
+  async function saveMarket(conn, season, lk) {
+    if (lk.m.seq === lk.seq0) return;
+    await conn.query('UPDATE snow_market SET state = ?, updated_at = UTC_TIMESTAMP(3) WHERE season = ?', [JSON.stringify(lk.m), season]);
+    const cut = (lk.m.aade || 0) - lk.aade0;
+    if (cut >= 1) await payAade(conn, season, cut);
+  }
+  const readMarket = async (season) => {
+    const [[row]] = await pool.query('SELECT state FROM snow_market WHERE season = ?', [season]);
+    return row ? loadMarket(row.state) : null;
+  };
+  // Time moves the market on (adds the clans that turned up since).
+  const marketTick = (m, S, now) => { mkt.addClans(m, S.clans, now); return mkt.tick(m, now, sigFor(m, S)); };
+  const mktRow = (season, c, kind, x, now) => [season, c, kind, x.t ?? null, x.qty ?? null, x.price ?? null, x.snow ?? 0, x.net ?? 0, x.detail == null ? null : JSON.stringify(x.detail), utc(now)];
+  const mktLog = (conn, rows) => (rows.length
+    ? conn.query('INSERT INTO snow_market_trades (season, character_id, kind, ticker, qty, price, snow, net, detail, at_utc) VALUES ?', [rows])
+    : null);
+  // Pays a player who is not the one asking (the Christmas cash-out, a delisting): straight SQL on their row.
+  async function marketPay(conn, season, r, kind, now) {
+    await conn.query(
+      `UPDATE snow_game SET balance = balance + ?, total = GREATEST(0, total + ?),
+              stats = JSON_SET(COALESCE(stats, '{}'), '$.mkt_net', COALESCE(JSON_VALUE(stats, '$.mkt_net'), 0) + ?)
+        WHERE season = ? AND character_id = ?`, [r.balance, r.net, r.net, season, r.c]);
+    await mktLog(conn, [mktRow(season, r.c, kind, { snow: r.balance, net: r.net, detail: r.sold ? { sold: r.sold } : null }, now)]);
+    await conn.query('INSERT INTO snow_events (season, character_id, kind, ref, amount, at_utc) VALUES (?, ?, ?, ?, ?, ?)', [season, r.c, `mkt_${kind}`, null, r.net, utc(now)]);
+  }
+  // The market moves the player's board total by `net` (profits and losses count, like the casino),
+  // never below 0, and kept out of snow_activity (city goal, cleared-snow stats).
+  function marketNet(s, net) {
+    const t0 = s.total;
+    s.total = Math.max(0, s.total + net);
+    s.casino_net += s.total - t0;
+    s.stats.mkt_net = (Number(s.stats.mkt_net) || 0) + net;
+  }
+
+  // Christmas: the first request after close_ms closes the market for good and pays everyone;
+  // the Touchstone gifts start working (stats.tgift_on: services/snowGame.js mult).
+  let mktSweptAt = 0;
+  async function marketSweep(season, force = false) {
+    if (!force && Date.now() - mktSweptAt < cacheMs(30_000)) return;
+    mktSweptAt = Date.now();
+    const cfg = await marketCfg();
+    if (!cfg || Date.now() < cfg.close_ms) return;
+    const m0 = await readMarket(season);
+    if (!m0 || m0.closed) return;
+    const S = await marketSignals(season);
+    await pokerTx(async (conn) => {
+      const lk = await lockMarket(conn, season, S);
+      if (lk.m.closed) return;
+      const now = Date.now();
+      marketTick(lk.m, S, Math.min(now, cfg.close_ms)); // the last minutes before the bell
+      for (const r of mkt.close(lk.m, now)) await marketPay(conn, season, r, 'close', now);
+      await conn.query(`UPDATE snow_game SET stats = JSON_SET(stats, '$.tgift_on', 1)
+                         WHERE season = ? AND JSON_VALUE(stats, '$.tgift') > 0`, [season]);
+      await saveMarket(conn, season, lk);
+    });
+  }
+
+  // The player's Touchstones, from their CURRENT character's sheet (a player on an old character's
+  // save still has their own sheet). Names only, and only ever sent to their owner.
+  async function touchstonesOf(ids, userId) {
+    if (ids.practice || ids.charId === game.THYMIOS.id) return [];
+    const [[ch]] = await pool.query('SELECT sheet FROM characters WHERE user_id = ? ORDER BY id LIMIT 1', [userId]);
+    const list = parseSheet(ch?.sheet).touchstones;
+    if (!Array.isArray(list)) return [];
+    return list.slice(0, mkt.MAX_TOUCH).map((x) => {
+      const raw = x && typeof x === 'object' ? x.name || x.title || '' : String(x ?? '');
+      const name = (typeof x === 'object' ? raw : raw.split(/[:-]/)[0]).trim().slice(0, 60);
+      return name;
+    }).filter(Boolean);
+  }
+  const NO_TOUCH = ['Ένας θνητός που ακόμα σε θυμάται'];
+  async function marketOut(req, m, s, now, cfg) {
+    const names = await touchstonesOf(req.snow, req.user.id);
+    const list = names.length ? names : NO_TOUCH;
+    const gifts = s.stats.mkt_gifts || {};
+    const v = mkt.view(m, req.snow.charId, now, { balance: s.balance, open: mktTrading(cfg, now), close_ms: cfg.close_ms });
+    v.touchstones = list.map((name, i) => ({ i, name, wish: mkt.wishOf(req.snow.charId, i, name, m), gift: gifts[i] || null }));
+    v.gift_cost = mkt.giftCost(game.perSec(s)) * (1 + mkt.SPREAD); // the price and the ΑΑΔΕ's 5%
+    v.gift_pct = mkt.GIFT_PCT;
+    v.wish_pct = mkt.WISH_PCT;
+    v.gift_bonus = Number(s.stats.tgift) || 0;
+    v.delivered = !!s.stats.tgift_on;
+    return v;
+  }
+
+  fastify.get('/api/snow/market', pre, async (req, reply) => {
+    const cfg = await marketCfg();
+    const now0 = Date.now();
+    if (!mktVisible(cfg, now0)) return reply.code(404).send({ error: 'Not found.' });
+    const season = req.snow.season;
+    if (now0 >= cfg.close_ms) await marketSweep(season, true);
+    let m = await readMarket(season);
+    if (!m || (!m.closed && now0 - m.tick_ms >= mkt.TICK_MS)) {
+      const S = await marketSignals(season);
+      m = await pokerTx(async (conn) => {
+        const lk = await lockMarket(conn, season, S);
+        if (!lk.m.closed) marketTick(lk.m, S, Math.min(Date.now(), cfg.close_ms));
+        await saveMarket(conn, season, lk);
+        return lk.m;
+      });
+    }
+    const r = await withRow(req.snow, () => {});
+    return { ...(req.query?.gs ? await view(req.snow, r.s, r.now) : {}), market: await marketOut(req, m, r.s, r.now, cfg) };
+  });
+
+  // { action: 'buy', t, snow } | { action: 'sell', t, qty | 'all' } | { action: 'found', name, ticker, product, stake }
+  // | { action: 'gift', i, t, product } | { action: 'follow', lead, snow } | { action: 'unfollow' } | { action: 'claim' }
+  // | { action: 'bond', t, snow } | { action: 'redeem', id } | { action: 'insure', t }
+  fastify.post('/api/snow/market', pre, async (req, reply) => {
+    const cfg = await marketCfg();
+    const b = req.body || {};
+    const season = req.snow.season;
+    if (!mktVisible(cfg, Date.now())) return reply.code(404).send({ error: 'Not found.' });
+    if (Date.now() >= cfg.close_ms) {
+      await marketSweep(season, true);
+      return reply.code(409).send({ error: 'Η αγορά έκλεισε: ο Άγιος Κάιν μοίρασε τα δώρα.' });
+    }
+    if (req.snow.hidden && ['found', 'follow'].includes(b.action)) return reply.code(403).send({ error: 'Ένας κρυφός χαρακτήρας δεν εμφανίζεται στο ταμπλό.' });
+    const S = await marketSignals(season); // before withRow: never await the pool while holding its connection
+    const name = req.snow.hidden ? '' : await seatName(req.snow); // a hidden character trades unnamed: off the public board and feed
+    const touch = b.action === 'gift' ? await touchstonesOf(req.snow, req.user.id) : null;
+    let lk = null;
+    const res = await withRow(req.snow, async (s, now, conn) => {
+      if (!s.unlocked) return LOCKED;
+      marketTick(lk.m, S, now);
+      const c = req.snow.charId;
+      const fail = (error) => ({ fail: { code: 409, error } });
+      const rows = [];
+      let out = {};
+      // dividends are taken with any action
+      const owed = mkt.claim(lk.m, c);
+      if (owed) { s.balance += owed; rows.push(mktRow(season, c, 'div', { snow: owed }, now)); s.log('mkt_div', null, owed); }
+      // and what bankruptcies left in the pending account: lost shares, bond recoveries, insurance payouts
+      const pend = mkt.settle(lk.m, c);
+      if (pend.items.length) {
+        s.balance += pend.snow;
+        marketNet(s, pend.net);
+        for (const x of pend.items) rows.push(mktRow(season, c, x.kind, { t: x.t, qty: x.qty ?? null, snow: x.snow, net: x.net }, now));
+        s.log('mkt_pend', null, pend.net);
+      }
+      if (b.action === 'buy') {
+        const r = mkt.buy(lk.m, c, name, String(b.t || ''), Math.floor(Number(b.snow)), s.balance, now);
+        if (r.error) return fail(r.error);
+        s.balance -= r.fill.snow;
+        mkt.mirror(lk.m, c);
+        rows.push(mktRow(season, c, 'buy', { t: r.fill.t, qty: r.fill.qty, price: r.fill.avg, snow: r.fill.snow }, now));
+        s.log('mkt_buy', r.fill.t, r.fill.snow);
+        out = { fill: r.fill };
+      } else if (b.action === 'sell') {
+        const r = mkt.sell(lk.m, c, name, String(b.t || ''), b.qty === 'all' ? 'all' : Number(b.qty), now);
+        if (r.error) return fail(r.error);
+        s.balance += r.fill.snow;
+        marketNet(s, r.fill.net);
+        mkt.mirror(lk.m, c);
+        rows.push(mktRow(season, c, 'sell', { t: r.fill.t, qty: r.fill.qty, price: r.fill.avg, snow: r.fill.snow, net: r.fill.net }, now));
+        s.log('mkt_sell', r.fill.t, r.fill.net);
+        out = { fill: r.fill };
+      } else if (b.action === 'found') {
+        const stake = Math.floor(Number(b.stake));
+        const r = mkt.found(lk.m, c, name, b, stake, s.balance, now);
+        if (r.error) return fail(r.error);
+        s.balance -= stake; // the ΑΑΔΕ's 5% comes out of the stake, like any buy
+        rows.push(mktRow(season, c, 'found', { t: r.t, snow: stake, detail: { fee: r.fee, name: lk.m.stocks[r.t].name, product: lk.m.stocks[r.t].products[0] } }, now));
+        s.log('mkt_found', r.t, stake);
+        out = { founded: r.t };
+      } else if (b.action === 'gift') {
+        const list = touch.length ? touch : NO_TOUCH;
+        const i = Number(b.i);
+        if (!Number.isInteger(i) || i < 0 || i >= list.length) return fail('Σε ποιον είναι το δώρο;');
+        const gifts = s.stats.mkt_gifts || {};
+        const cost = mkt.giftCost(game.perSec(s));
+        const wish = mkt.wishOf(c, i, list[i], lk.m);
+        const r = mkt.gift(lk.m, c, name, i, String(b.t || ''), String(b.product || ''), wish, cost, s.balance, gifts, now);
+        if (r.error) return fail(r.error);
+        s.balance -= r.cost;
+        gifts[i] = { t: b.t, product: b.product, wished: r.wished, pct: r.pct, ms: now };
+        s.stats.mkt_gifts = gifts;
+        s.stats.tgift = Object.values(gifts).reduce((a, g) => a + (Number(g.pct) || 0), 0);
+        rows.push(mktRow(season, c, 'gift', { t: b.t, snow: r.cost, detail: { product: b.product, wished: r.wished, pct: r.pct } }, now)); // never the Touchstone's name
+        s.log('mkt_gift', b.t, r.cost);
+        out = { gift: { wished: r.wished, pct: r.pct } };
+      } else if (b.action === 'follow') {
+        const lead = Number(b.lead);
+        const L = lk.m.pos[lead];
+        const r = mkt.follow(lk.m, c, name, lead, L?.name || '', Math.floor(Number(b.snow)), s.balance, now);
+        if (r.error) return fail(r.error);
+        s.balance -= Math.floor(Number(b.snow));
+        rows.push(mktRow(season, c, 'follow', { snow: Math.floor(Number(b.snow)), detail: { lead } }, now));
+        s.log('mkt_follow', lead, Math.floor(Number(b.snow)));
+      } else if (b.action === 'unfollow') {
+        const r = mkt.unfollow(lk.m, c, now);
+        if (r.error) return fail(r.error);
+        s.balance += r.snow;
+        marketNet(s, r.net);
+        rows.push(mktRow(season, c, 'unfollow', { snow: r.snow, net: r.net, detail: { lead: r.lead, in: r.in } }, now));
+        s.log('mkt_unfollow', r.lead, r.net);
+        out = { unfollow: { snow: r.snow, net: r.net } };
+      } else if (b.action === 'bond') {
+        const r = mkt.bond(lk.m, c, name, String(b.t || ''), Math.floor(Number(b.snow)), s.balance, now);
+        if (r.error) return fail(r.error);
+        s.balance -= r.bond.amt;
+        rows.push(mktRow(season, c, 'bond', { t: r.bond.t, snow: r.bond.amt, detail: { id: r.bond.id, rate: r.bond.rate } }, now));
+        s.log('mkt_bond', r.bond.t, r.bond.amt);
+        out = { bond: r.bond };
+      } else if (b.action === 'redeem') {
+        const r = mkt.redeem(lk.m, c, b.id, now);
+        if (r.error) return fail(r.error);
+        s.balance += r.snow;
+        marketNet(s, r.net);
+        rows.push(mktRow(season, c, 'redeem', { t: r.t, snow: r.snow, net: r.net, detail: { amt: r.amt, interest: r.interest } }, now));
+        s.log('mkt_redeem', r.t, r.net);
+        out = { redeem: r };
+      } else if (b.action === 'insure') {
+        const r = mkt.insure(lk.m, c, String(b.t || ''), s.balance, now, cfg.close_ms);
+        if (r.error) return fail(r.error);
+        s.balance -= r.premium;
+        rows.push(mktRow(season, c, 'insure', { t: String(b.t), snow: r.premium, detail: { cover: r.cover } }, now));
+        s.log('mkt_insure', b.t, r.premium);
+        out = { insure: r };
+      } else if (b.action !== 'claim') {
+        return { fail: { code: 400, error: 'Unknown action.' } };
+      }
+      await mktLog(conn, rows);
+      await saveMarket(conn, season, lk);
+      return { ...out, owed, pend: pend.items.length ? { snow: pend.snow, net: pend.net } : null };
+    }, { before: async (conn) => { lk = await lockMarket(conn, season, S); return lk; } });
+    if (res.fail) return send(reply, req.snow, res);
+    return { ...(await view(req.snow, res.s, res.now)), ...res.out, market: await marketOut(req, lk.m, res.s, res.now, cfg) };
+  });
+
+  // Admin > Snow: the market's times, the storytellers' headlines (a shock to one stock or all),
+  // and taking a player's company off the board.
+  fastify.get('/api/admin/snow/market', adminOnly, async () => {
+    const cfg = await marketCfg();
+    const m = await readMarket(game.seasonKey());
+    return {
+      market: cfg, closed: !!m?.closed,
+      stocks: m ? Object.values(m.stocks).filter((x) => !x.delisted).map((x) => ({ t: x.t, name: x.name, kind: x.kind, founder_name: x.founder_name || null, p: x.p, risk: mkt.risk(x) })) : [],
+      busts: m?.busts || [],
+      news: m?.news || [],
+    };
+  });
+  fastify.post('/api/admin/snow/market', adminOnly, async (req, reply) => {
+    const b = req.body || {};
+    const season = game.seasonKey();
+    // Hiding the market, or moving its opening to later, would strand everyone's snow inside it
+    // (no request could reach it, no sweep would pay it out): refused while anyone holds anything.
+    const stuck = async () => { const m = await readMarket(season); return !!m && !m.closed && mkt.held(m); };
+    const STUCK = 'Players hold shares, follow accounts or dividends in the market: it can only close (set the close time to now) and pay them out.';
+    if (b.clear === true) {
+      if (await stuck()) return reply.code(409).send({ error: STUCK });
+      await setSetting('snow_market', ''); mktCfgCache.at = 0; return { market: null };
+    }
+    if (b.open_ms !== undefined || b.close_ms !== undefined) {
+      if (!Number.isInteger(b.open_ms) || !Number.isInteger(b.close_ms) || b.open_ms >= b.close_ms) return reply.code(400).send({ error: 'The market must open before it closes.' });
+      if (b.close_ms > game.seasonEnd(season).getTime()) return reply.code(400).send({ error: 'The market must close before the season does.' });
+      const m = await readMarket(season);
+      if (m?.closed) return reply.code(409).send({ error: 'The market has already closed and paid everyone out.' });
+      if (b.open_ms > Date.now() && (await stuck())) return reply.code(409).send({ error: STUCK });
+      await setSetting('snow_market', JSON.stringify({ open_ms: b.open_ms, close_ms: b.close_ms }));
+      mktCfgCache.at = 0;
+      return { market: await marketCfg() };
+    }
+    if (b.shock || b.delist || b.bust) {
+      const m0 = await readMarket(season);
+      if (!m0 || m0.closed) return reply.code(409).send({ error: 'The market is not running.' });
+      const S = await marketSignals(season);
+      const out = await pokerTx(async (conn) => {
+        const lk = await lockMarket(conn, season, S);
+        const now = Date.now();
+        marketTick(lk.m, S, now);
+        if (b.shock) {
+          const t = b.shock.t || null;
+          const pct = Number(b.shock.pct);
+          const text = String(b.shock.text || '').trim();
+          if (t && !lk.m.stocks[t]) return { error: 'No such stock.' };
+          if (!Number.isFinite(pct) || pct === 0 || Math.abs(pct) > 0.5) return { error: 'The move is -50% to +50%, not 0.' };
+          if (!text) return { error: 'Write the headline.' };
+          mkt.shock(lk.m, t, pct, text, now);
+        } else if (b.bust) {
+          if (!mkt.bankrupt(lk.m, String(b.bust), now)) return { error: 'No such stock on the board.' };
+        } else {
+          const paid = mkt.delist(lk.m, String(b.delist), now);
+          if (!paid) return { error: 'Only a player company still on the board can be delisted.' };
+          for (const r of paid) await marketPay(conn, season, r, 'delist', now);
+        }
+        await saveMarket(conn, season, lk);
+        return { ok: true };
+      });
+      if (out.error) return reply.code(400).send({ error: out.error });
+      return out;
+    }
+    return reply.code(400).send({ error: 'Nothing to do.' });
+  });
+
   // ── The Haven (services/snowElysium.js) ──
   // Open from the day the union opens until the weekend closes (snow_strike open_ms .. close_ms): 404 before.
   // The house lives in stats.ely and is settled in withRow on every request, like the helpers.
@@ -1348,7 +1832,12 @@ module.exports = async function (fastify, opts) {
   // The live news bar (services/snowFeed.js): fetched when the window opens and
   // once a minute while it stays open.
   fastify.get('/api/snow/feed', pre, async (req) => {
-    const [feed, g, days, cdays] = await Promise.all([buildFeed(pool, req.snow), goalNow(), casinoDays(), carolDays()]);
+    const [feed, g, days, cdays, mcfg] = await Promise.all([buildFeed(pool, req.snow), goalNow(), casinoDays(), carolDays(), marketCfg()]);
+    if (mktTrading(mcfg, Date.now())) {
+      // the market's own headlines among the others: companies only, never who traded
+      const hl = mkt.headlines(await readMarket(req.snow.season), Date.now());
+      feed.lines = feed.lines.flatMap((l, i) => (hl[i] ? [hl[i], l] : [l])).concat(hl.slice(feed.lines.length));
+    }
     if (cdays.includes(game.athens(Date.now()).date)) {
       feed.lines = ['Κάλαντα απόψε! Πάρε το τρίγωνο και χτύπα τις πόρτες των havens της Αθήνας. Όσο καλύτερα τα πεις, τόσο μεγαλύτερο το κέρασμα.', ...feed.lines];
     }
@@ -1459,9 +1948,10 @@ module.exports = async function (fastify, opts) {
   // Admin > Snow: start/stop a live event, set/clear the city goal.
   fastify.get('/api/admin/snow/live', adminOnly, async () => {
     const now = Date.now();
-    const [live, g, strike] = await Promise.all([liveNow(), goalNow(), strikeNow()]);
+    const [live, g, strike, market] = await Promise.all([liveNow(), goalNow(), strikeNow(), marketCfg()]);
     return {
       strike,
+      market, // the stock market's times, for the admin Calendar
       events: Object.entries(game.LIVE).map(([kind, x]) => ({ kind, ...x })),
       max_min: game.LIVE_MAX_MIN,
       live: liveOut(live, now),

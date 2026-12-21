@@ -280,6 +280,7 @@ const UNION_DISCOUNT = 0.25;     // union members pay this much less to let some
 const RUSH_BASE = 0.15;          // a rush's chance of an incident, +RUSH_STEP for each rush in the last RUSH_WINDOW
 const RUSH_STEP = 0.12;
 const RUSH_WINDOW = 0.5 * HOUR;
+const RUSH_KEEP = 20;            // newest rushes kept per room: RUSH_STEP * 20 is far past the 0.9 cap
 const RISK_DIV = 150;            // an hour's chaos points -> the chance an incident breaks out that hour
 const RISK_MAX = 0.15;
 const INC_HP = 10;               // an incident's toughness per slot of width (resident-minutes at skill 5)
@@ -1093,6 +1094,9 @@ function rush(ely, roomId, now, at = {}) {
   r.rush = (r.rush || []).filter((t) => now - t < RUSH_WINDOW);
   const risk = rushRisk(r, cr, at, fx, now);
   r.rush.push(now);
+  // Only the count matters and the risk caps at 0.9 long before RUSH_KEEP: spam (878 in a window, 12-19)
+  // once grew stats past its 64 KB TEXT column and failed every save.
+  if (r.rush.length > RUSH_KEEP) r.rush = r.rush.slice(-RUSH_KEEP);
   ely.n += 1;
   count(ely, now, 'rush');
   bump(ely, 'rush');

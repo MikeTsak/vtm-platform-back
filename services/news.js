@@ -86,7 +86,7 @@ async function getAuthorSignature(entryId, pool) {
     titles = titles.filter(t => typeof t === 'string' && t.trim().length > 0);
 
     if (titles.length > 0) {
-      const TITLES = ['Prince', 'Seneschal', 'Primogen', 'Sheriff', 'Scourge', 'Keeper', 'Harpy', 'Assistant Harpy', 'Hound', 'Shadow', 'Whip'];
+      const TITLES = ['Prince', 'Seneschal', 'Primogen', 'Sheriff', 'Scourge', 'Keeper', 'Harpy', 'Assistant Harpy', 'Herald', 'Hound', 'Shadow', 'Whip'];
       const sorted = [...titles].sort((a, b) => {
         let aIdx = TITLES.indexOf(a);
         let bIdx = TITLES.indexOf(b);

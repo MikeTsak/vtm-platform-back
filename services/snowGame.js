@@ -281,7 +281,9 @@ function repairPotency(s) {
 // worth (PRESTIGE_BONUS) to the Diablerie bonus instead (user rule 12-14).
 const secretCount = (s) => (s.achievements || []).filter((id) => SECRET_IDS.has(id)).length;
 const bloodBonus = (s) => PRESTIGE_BONUS * ((Number(s.prestige) || 0) + secretCount(s));
-const mult = (s) => (1 + bloodBonus(s)) * (1 + ACH_BONUS * ((s.achievements?.length || 0) - secretCount(s))) * DEEP_MULT ** perkRank(s, 'deep_blood');
+// giftBonus: the Touchstones' Christmas gifts (services/snowMarket.js), from the market's close (stats.tgift_on) to the season's end
+const giftBonus = (s) => (s.stats?.tgift_on ? Number(s.stats.tgift) || 0 : 0);
+const mult = (s) => (1 + bloodBonus(s)) * (1 + ACH_BONUS * ((s.achievements?.length || 0) - secretCount(s))) * DEEP_MULT ** perkRank(s, 'deep_blood') * (1 + giftBonus(s));
 const helperMult = (id, upgrades) => 2 ** UPGRADE_AT.filter((_, k) => upgrades?.includes(`${id}:${k}`)).length;
 
 // Snow per second from helpers, with upgrades, achievements and Diablerie; no

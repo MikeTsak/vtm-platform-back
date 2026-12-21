@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Erebus Portal API",
-    "version": "1.0.364",
+    "version": "1.0.368",
     "description": "API documentation for the Vampire: The Masquerade RPG portal."
   },
   "servers": [
@@ -2784,6 +2784,109 @@
                     "example": "any"
                   },
                   "run": {
+                    "example": "any"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/snow/market": {
+      "get": {
+        "description": "",
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      },
+      "post": {
+        "description": "",
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "example": "any"
+                  },
+                  "t": {
+                    "example": "any"
+                  },
+                  "snow": {
+                    "example": "any"
+                  },
+                  "qty": {
+                    "example": "any"
+                  },
+                  "stake": {
+                    "example": "any"
+                  },
+                  "i": {
+                    "example": "any"
+                  },
+                  "product": {
+                    "example": "any"
+                  },
+                  "lead": {
+                    "example": "any"
+                  },
+                  "id": {
+                    "example": "any"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/snow/market": {
+      "get": {
+        "description": "",
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      },
+      "post": {
+        "description": "",
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "clear": {
+                    "example": "any"
+                  },
+                  "open_ms": {
+                    "example": "any"
+                  },
+                  "close_ms": {
+                    "example": "any"
+                  },
+                  "shock": {
+                    "example": "any"
+                  },
+                  "delist": {
+                    "example": "any"
+                  },
+                  "req": {
                     "example": "any"
                   }
                 }

@@ -433,6 +433,15 @@ describe('rush, incidents, the gate, the Haven, merits, flaws, the day', () => {
     expect(e.rush(a, roomOfType(a, 'water').id, 0).error).toMatch(/κανείς/); // nobody works there
     expect(e.rush(a, roomOfType(a, 'dorm').id, 0).error).toBeTruthy();
   });
+  it('rush spam keeps a short list (878 in a window once overflowed the stats column)', () => {
+    const a = fresh('spam');
+    const pw = roomOfType(a, 'power');
+    a.who.cyclops = { r: pw.id, at: 0 };
+    let last;
+    for (let i = 0; i < 300; i += 1) { last = e.rush(a, pw.id, i * 2000); pw.inc = null; }
+    expect(pw.rush.length).toBe(20);
+    expect(last.risk).toBe(0.9);
+  });
   it('an incident stops the room; taps count at most six a second; the crew puts it out in time', () => {
     const a = fresh();
     const food = roomOfType(a, 'food');

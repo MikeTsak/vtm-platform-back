@@ -144,6 +144,8 @@ async function buildSnowStats(pool, now = new Date(), opts = {}) {
   const casino = await casinoCards(pool, season, byId, award);
   // Κάλαντα (migration 0101): every song started, at every door
   const kalanda = await carolCards(pool, season, byId, award, opts.doors || [], WHEN);
+  // Το Χρηματιστήριο του Αγίου Κάιν (migration 0107): every trade, gift, follow and the Christmas cash-out
+  const market = await marketCards(pool, season, byId, award);
   // The Haven weekend (services/snowHavenStats.js), this weekend's houses only
   const { buildHavenStats } = require('./snowHavenStats'); // here, not at the top: it requires this file
   const haven = (await buildHavenStats(pool, now, opts.strikeId || null)).sections;
@@ -213,7 +215,8 @@ async function buildSnowStats(pool, now = new Date(), opts = {}) {
       list('snow.badges', 'Rarest badges anyone has', badgeRows),
     ]),
     casino,
-    ...haven,
+    ...haven, // the Haven right after the casino (user 12-18)
+    market,
     kalanda,
   ].filter((sec) => sec?.cards.length);
 
@@ -311,6 +314,64 @@ async function casinoCards(pool, season, byId, award) {
     bars('snow.casino.wagered', 'Who wagered the most', rank('staked').slice(0, 15).map((e) => ({ label: e.c.name, user: e.c.user, value: e.n })), 'snow'),
     list('snow.casino.net', 'Up and down', all.filter((p) => p.net).sort((a, b) => b.net - a.net).slice(0, 15)
       .map((p) => ({ name: p.c.name, user: p.c.user, value: `${p.net >= 0 ? '+' : '-'}${big(Math.abs(p.net))}` }))),
+  ]);
+}
+
+// The Christmas stock market (snow_market_trades): visible characters only (byId); never a Touchstone's name
+// (the trades table never stores one). net = what the market moved a player's board total by.
+async function marketCards(pool, season, byId, award) {
+  const [rows] = await pool.query('SELECT character_id, kind, ticker, snow, net, detail FROM snow_market_trades WHERE season = ?', [season]);
+  if (!rows.length) return null;
+  // bankruptcies live in the market's own state (one has no row of its own when nobody held the company)
+  const [[mrow]] = await pool.query('SELECT state FROM snow_market WHERE season = ?', [season]);
+  let busts = [];
+  try { busts = (mrow ? JSON.parse(mrow.state).busts : null) || []; } catch { busts = []; }
+  const per = new Map();
+  const me = (id) => { const p = byId.get(id); if (!p) return null; if (!per.has(id)) per.set(id, { c: p.c, vol: 0, net: 0, trades: 0, gifts: 0, divs: 0, followers: 0, lent: 0, insured: 0, wiped: 0 }); return per.get(id); };
+  const tick = new Map();
+  const tk = (t) => tick.get(t) || tick.set(t, { vol: 0, gifts: 0, buys: 0 }).get(t);
+  let vol = 0, gifts = 0, wished = 0, founded = [], bonds = 0, policies = 0;
+  for (const r of rows) {
+    const snow = Number(r.snow) || 0, n = Number(r.net) || 0;
+    let d = null; try { d = r.detail ? JSON.parse(r.detail) : null; } catch { /* a bad row loses its detail */ }
+    const p = me(r.character_id);
+    if (r.kind === 'buy' || r.kind === 'sell') { vol += snow; if (r.ticker) { tk(r.ticker).vol += snow; if (r.kind === 'buy') tk(r.ticker).buys++; } if (p) { p.vol += snow; p.trades++; } }
+    if (['sell', 'unfollow', 'close', 'delist', 'redeem', 'bust', 'recovery', 'insured', 'repaid'].includes(r.kind) && p) p.net += n;
+    if (r.kind === 'bond') { bonds++; if (p) p.lent += snow; }
+    if (r.kind === 'insure') policies++;
+    if (r.kind === 'insured' && p) p.insured += snow;
+    if (r.kind === 'bust' && p) p.wiped -= n;
+    if (r.kind === 'gift') { gifts++; if (d?.wished) wished++; if (r.ticker) tk(r.ticker).gifts++; if (p) p.gifts++; }
+    if (r.kind === 'div' && p) p.divs += snow;
+    if (r.kind === 'follow' && d?.lead != null) { const l = me(Number(d.lead)); if (l) l.followers++; }
+    if (r.kind === 'found' && p) founded.push({ name: `${d?.name || r.ticker} (${r.ticker})`, by: p.c.name, user: p.c.user, value: big(snow) });
+  }
+  const all = [...per.values()];
+  const rank = (k, sign = 1) => all.filter((p) => sign * p[k] > 0).sort((a, b) => sign * (b[k] - a[k])).map((p) => ({ c: p.c, n: p[k] }));
+  return section('market', 'Χρηματιστήριο του Αγίου Κάιν', 'fa-chart-line', [
+    hero('snow.market.vol', 'Χιόνι που άλλαξε χέρια στο χρηματιστήριο', big(vol), `${num(gifts)} Christmas gifts bought, ${num(wished)} of them exactly what was wished for.`),
+    tiles('snow.market.tiles', 'On the floor', [
+      { label: 'Trades', value: num(rows.filter((r) => r.kind === 'buy' || r.kind === 'sell').length) },
+      { label: 'Traders', value: num(new Set(rows.filter((r) => r.kind === 'buy').map((r) => r.character_id)).size) },
+      { label: 'Companies founded', value: num(founded.length) },
+      { label: 'Follow accounts opened', value: num(rows.filter((r) => r.kind === 'follow').length) },
+      { label: 'Bonds bought', value: num(bonds) },
+      { label: 'Insurance policies', value: num(policies) },
+      { label: 'Bankruptcies', value: num(busts.length) },
+    ]),
+    award('snow.market.a.wolf', 'The Wolf of Σοφοκλέους', 'fa-crown', rank('net'), (n) => `up ${big(n)} on the board`),
+    award('snow.market.a.crash', 'Bought high, sold low', 'fa-arrow-trend-down', rank('net', -1), (n) => `down ${big(-n)}`),
+    award('snow.market.a.volume', 'Never left the floor', 'fa-chart-line', rank('vol'), (n) => `${big(n)} traded`),
+    award('snow.market.a.guru', 'Everybody follows', 'fa-people-group', rank('followers'), (n) => `${num(n)} follow accounts`),
+    award('snow.market.a.santa', 'Santa Caine\'s helper', 'fa-gift', rank('gifts'), (n) => `${num(n)} gifts for the people who matter`),
+    award('snow.market.a.divs', 'Lives off dividends', 'fa-coins', rank('divs'), (n) => `${big(n)} in dividends`),
+    award('snow.market.a.bonds', 'Safe as houses', 'fa-landmark', rank('lent'), (n) => `${big(n)} lent in bonds`),
+    award('snow.market.a.insured', 'Saw it coming', 'fa-umbrella', rank('insured'), (n) => `${big(n)} paid by the insurance`),
+    award('snow.market.a.wiped', 'Went down with the ship', 'fa-ship', rank('wiped'), (n) => `${big(n)} lost in bankruptcies`),
+    bars('snow.market.gifts', 'Gifts sold per company', [...tick].filter(([, t]) => t.gifts).sort((a, b) => b[1].gifts - a[1].gifts).map(([label, t]) => ({ label, value: t.gifts })), 'gifts'),
+    bars('snow.market.volume', 'Most traded stocks', [...tick].filter(([, t]) => t.vol).sort((a, b) => b[1].vol - a[1].vol).slice(0, 15).map(([label, t]) => ({ label, value: t.vol })), 'snow'),
+    list('snow.market.founded', 'Companies founded', founded.map((f) => ({ name: `${f.name}, ${f.by}`, user: f.user, value: f.value }))),
+    list('snow.market.busts', 'Bankruptcies', busts.map((b) => ({ name: `${b.name} (${b.t})`, value: new Date(b.ms).toISOString().slice(0, 16).replace('T', ' ') }))),
   ]);
 }
 

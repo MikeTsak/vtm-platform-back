@@ -329,7 +329,7 @@ module.exports = async function (fastify, opts) {
   });
 
   // Push an already-published announcement to every player. Only its author
-  // (a Prince/Seneschal) or an admin, so the push text is always a real decree.
+  // (a Prince/Seneschal/Herald) or an admin, so the push text is always a real decree.
   fastify.post('/api/court-actions/decrees/:newsId/push', { preHandler: [authRequired, requireCapability('decree')] }, async (req, reply) => {
     const [[entry]] = await pool.query("SELECT id, title, author_id FROM news_entries WHERE id=? AND type='announcement'", [req.params.newsId]);
     if (!entry) return reply.status(404).send({ error: 'Decree not found' });

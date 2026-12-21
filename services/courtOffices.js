@@ -10,14 +10,14 @@ const pool = require('../db');
 const { isAdmin, isCourt } = require('./guards');
 // Holding one of these is what makes an account a court user. The Hierarchy page
 // gets this list from /camarilla/roster (main_court), so it is defined only here.
-const MAIN_COURT = ['Prince', 'Seneschal', 'Sheriff', 'Keeper', 'Harpy', 'Assistant Harpy', 'Hound', 'Shadow', 'Scourge'];
+const MAIN_COURT = ['Prince', 'Seneschal', 'Sheriff', 'Keeper', 'Harpy', 'Assistant Harpy', 'Herald', 'Hound', 'Shadow', 'Scourge'];
 
 // Which offices may do what. Admin may do everything.
 const CAN = {
   callBloodHunt: ['Prince'],                                  // goes live at once, and ratifies proposals
   proposeBloodHunt: ['Seneschal', 'Sheriff', 'Scourge'],      // needs the Prince to ratify
   security: ['Prince', 'Seneschal', 'Sheriff', 'Scourge', 'Hound'], // the dangerous-domains ranking
-  decree: ['Prince', 'Seneschal'],                            // announcement + push to every player
+  decree: ['Prince', 'Seneschal', 'Herald'],                  // announcement + push to every player
   wanted: ['Sheriff', 'Scourge', 'Hound'],
   harpy: ['Harpy', 'Assistant Harpy'],
   keeper: ['Keeper'],

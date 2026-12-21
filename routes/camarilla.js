@@ -16,7 +16,9 @@ module.exports = async function (fastify, opts) {
 
   /* --- Camarilla Hierarchy API --- */
 
-  // 1. Fetch combined roster (Admin)
+  // 1. Fetch combined roster (Admin). Every archived character, fate or not: one archived from
+  // Admin > Characters without a fate must be found here to be marked deceased/left (char 30, 12-17).
+  // The players' roster (2.) keeps RETIRED_WITH_FATE.
   fastify.get('/api/admin/camarilla/roster', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
     try {
       const [players] = await pool.query(
@@ -28,8 +30,8 @@ module.exports = async function (fastify, opts) {
               c.sheet
        FROM characters c
        LEFT JOIN users u ON c.user_id = u.id
-       WHERE (c.user_id IS NOT NULL OR ${RETIRED_WITH_FATE})
-         AND (c.is_bloodhunted = 1 OR c.is_deceased = 1 OR c.is_missing = 1 OR c.sheet IS NULL OR (JSON_EXTRACT(c.sheet, '$.is_active') = true OR JSON_UNQUOTE(JSON_EXTRACT(c.sheet, '$.is_active')) IN ('true', '1')))`
+       WHERE (c.user_id IS NOT NULL OR c.retired_user_id IS NOT NULL)
+         AND (c.retired_user_id IS NOT NULL OR c.is_bloodhunted = 1 OR c.is_deceased = 1 OR c.is_missing = 1 OR c.sheet IS NULL OR (JSON_EXTRACT(c.sheet, '$.is_active') = true OR JSON_UNQUOTE(JSON_EXTRACT(c.sheet, '$.is_active')) IN ('true', '1')))`
       );
       const [npcs] = await pool.query(
         `SELECT n.id, NULL as user_id, n.name, n.clan, n.camarilla_titles as titles, n.status, n.image_url, 
@@ -40,7 +42,7 @@ module.exports = async function (fastify, opts) {
       );
 
       const format = (list) => list
-        .filter(item => item.type !== 'player' || Boolean(item.is_bloodhunted || item.is_deceased || item.is_missing) || (!item.sheet ? true : parseSheet(item.sheet).is_active === true))
+        .filter(item => item.type !== 'player' || !item.user_id || Boolean(item.is_bloodhunted || item.is_deceased || item.is_missing) || (!item.sheet ? true : parseSheet(item.sheet).is_active === true))
         .map(({ sheet, ...item }) => ({
           ...item,
           titles: typeof item.titles === 'string' ? JSON.parse(item.titles) : (item.titles || []),
