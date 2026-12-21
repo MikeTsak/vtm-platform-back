@@ -217,4 +217,4 @@ async function buildFeed(pool, { season, charId }, nowMs = Date.now()) {
   return { lines };
 }
 
-module.exports = { buildFeed, GOSSIP, first };
+module.exports = { buildFeed, GOSSIP, first, big };

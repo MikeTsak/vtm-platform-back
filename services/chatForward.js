@@ -18,7 +18,7 @@ const { canAccessChatMedia } = require('./chatMedia');
 // The author's character name (or the retired character's, via its archive
 // account), like the chat history shows it; the account name only as fallback.
 const AUTHOR = 'COALESCE(c.name, u.display_name)';
-const CHAR = 'LEFT JOIN characters c ON c.user_id = u.id OR c.id = u.archived_character_id';
+const CHAR = 'LEFT JOIN characters c ON c.user_id = u.id OR (c.id = u.archived_character_id AND u.erased_at IS NULL)';
 const SOURCES = {
   dm: {
     sql: `SELECT m.body, m.attachment_id, m.forwarded_from, ${AUTHOR} AS author

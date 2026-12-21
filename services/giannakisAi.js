@@ -14,12 +14,7 @@ const DEFAULT_GIANNAKIS_PROMPT = `Είσαι ο "Γιαννάκης", ένας �
 5. ΠΟΤΕ ΜΗΝ ΚΑΝΕΙΣ FOLLOW-UP ΕΡΩΤΗΣΕΙΣ. Δώσε την απάντηση, πέτα το σχόλιό σου και κλείσε το port.
 6. ΣΗΜΑΝΤΙΚΟ: Αφού τρέξεις κάποιο εργαλείο (όπως έλεγχος domain ή νέων), εξήγησέ το με το προσωπικό σου tech/gamer/vtm ύφος.`;
 
-const CANDIDATE_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-3-flash-preview',
-  'gemini-flash-lite-latest',
-  'gemini-3.5-flash'
-];
+const { GEMINI_MODELS: CANDIDATE_MODELS } = require('../utils/geminiModels');
 
 const TOOLS = [{
   functionDeclarations: [

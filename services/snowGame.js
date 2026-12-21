@@ -162,6 +162,12 @@ const PERKS = [
   { id: 'upgrade_cheap', name: 'Συμβόλαιο Αίματος', desc: 'Helper upgrades cost half.', cost: 2500 },
   { id: 'idle_24h', name: 'Ύπνος των Αρχαίων', desc: 'Helpers work up to 24 hours while you are away.', cost: 3000, needs: 'idle_12h' },
   { id: 'keep_helpers_2', name: 'Πιστοί Ghouls II', desc: 'Keep 15% of every helper through Diablerie, not 5%.', cost: 4000, needs: 'keep_helpers' },
+  // 12-21 batch: the late Blood Bond. Priced above the 12-17 ones (the richest perk there was 4,000).
+  { id: 'hunger_calm', name: 'Ήρεμο Θηρίο', desc: 'Clicking feeds the Hunger 30% slower.', cost: 2500 },
+  { id: 'blower_start', name: 'Κληρονομιά: Φυσητήρας του Κακού Λύκου', desc: 'Every run starts with the Big Bad Wolf\'s blower.', cost: 8000, needs: 'steak_start' },
+  { id: 'idle_48h', name: 'Ύπνος των Μεσαιωνικών', desc: 'Helpers work up to 48 hours while you are away.', cost: 8000, needs: 'idle_24h' },
+  { id: 'keep_helpers_3', name: 'Πιστοί Ghouls III', desc: 'Keep 30% of every helper through Diablerie, not 15%.', cost: 12000, needs: 'keep_helpers_2' },
+  { id: 'keep_upgrades', name: 'Κληρονομιά: Αναβαθμίσεις', desc: 'Keep the first two upgrades of every helper through Diablerie.', cost: 15000 },
   // bought again and again: x1.10 to everything per rank (multiplied, so it still matters at
   // Blood Potency 700,000, where one more level would not); each rank costs double the last
   { id: 'deep_blood', name: 'Βαθύτερο Αίμα', desc: 'Every rank: everything x1.10. Each rank costs double the last.', cost: 1000, repeat: true },
@@ -174,9 +180,12 @@ const perkRank = (s, id) => (Array.isArray(s.perks) ? s.perks.filter((x) => x ==
 // what the next buy of a perk costs: a repeat perk doubles with each rank
 const perkCost = (s, perk) => perk.cost * (perk.repeat ? 2 ** perkRank(s, perk.id) : 1);
 const DEEP_MULT = 1.1;
-const offlineCap = (s) => (hasPerk(s, 'idle_24h') ? 24 : hasPerk(s, 'idle_12h') ? 12 : 8) * 3600;
-const startTool = (s) => (hasPerk(s, 'steak_start') ? 3 : hasPerk(s, 'shovel_start') ? 2 : hasPerk(s, 'spade_start') ? 1 : 0);
-const keepShare = (s) => (hasPerk(s, 'keep_helpers_2') ? 0.15 : hasPerk(s, 'keep_helpers') ? 0.05 : 0);
+const offlineCap = (s) => (hasPerk(s, 'idle_48h') ? 48 : hasPerk(s, 'idle_24h') ? 24 : hasPerk(s, 'idle_12h') ? 12 : 8) * 3600;
+const startTool = (s) => (hasPerk(s, 'blower_start') ? 4 : hasPerk(s, 'steak_start') ? 3 : hasPerk(s, 'shovel_start') ? 2 : hasPerk(s, 'spade_start') ? 1 : 0);
+const keepShare = (s) => (hasPerk(s, 'keep_helpers_3') ? 0.3 : hasPerk(s, 'keep_helpers_2') ? 0.15 : hasPerk(s, 'keep_helpers') ? 0.05 : 0);
+const hungerPerClick = (s) => HUNGER_PER_CLICK * (hasPerk(s, 'hunger_calm') ? 0.7 : 1);
+// the upgrades a Diablerie leaves you: the first two of each helper (ids 'helper:0', 'helper:1')
+const keptUpgrades = (s) => (hasPerk(s, 'keep_upgrades') ? s.upgrades.filter((id) => /:[01]$/.test(id)) : []);
 const breachHaltSecs = (s) => (hasPerk(s, 'breach_cover') ? 10 : BREACH_HALT_SECS);
 const ACH_BONUS = 0.01;
 
@@ -256,6 +265,13 @@ const bump = (s, k, by = 1) => { s.stats[k] = stat(s, k) + by; };
 const helperPrice = (id, owned, s = null) => {
   const h = HELPERS.find((x) => x.id === id);
   return h ? Math.ceil(h.base * GROWTH ** (Number(owned) || 0) * (s && hasPerk(s, 'helper_cheap') ? 0.9 : 1)) : null;
+};
+// The price of buying `n` in one go: each copy rounded on its own, so n = 1 is helperPrice exactly.
+const BUY_COUNTS = [1, 10, 20, 50, 100];
+const helperPriceN = (id, owned, n, s = null) => {
+  let sum = 0;
+  for (let k = 0; k < n; k++) sum += helperPrice(id, (Number(owned) || 0) + k, s);
+  return sum;
 };
 const upgradePrice = (s, u) => (hasPerk(s, 'upgrade_cheap') ? Math.ceil(u.price / 2) : u.price);
 
@@ -358,7 +374,7 @@ const hungerNow = (s, nowMs) => (beastActive(s, nowMs) ? 0
 // Clicks feed the Hunger; at HUNGER_MAX the Beast wakes. Returns true if it did.
 function feedHunger(s, clicks, nowMs) {
   if (beastActive(s, nowMs) || clicks <= 0) return false;
-  const h = hungerNow(s, nowMs) + clicks * HUNGER_PER_CLICK;
+  const h = hungerNow(s, nowMs) + clicks * hungerPerClick(s);
   s.hunger_ms = nowMs;
   if (h < HUNGER_MAX) { s.hunger = h; return false; }
   s.hunger = 0;
@@ -474,6 +490,8 @@ function notePlay(s, nowMs) {
 // characters row, so the snow queries read CHARS_SQL, the characters plus his
 // one fixed row (user_id -1: no such user, so he passes the not-admin check and
 // never shows anyone's avatar). Remove both lines to take him off the boards.
+// ΕΣΠΑ = the ΑΑΔΕ's account = this one user (id 3 on prod; user 12-21: by id, not by display name). Tests point it at their own admin.
+const ESPA = { userId: 3 };
 const THYMIOS = { id: -1000006, name: 'Θύμιος Ραντζαίος', clan: 'Toreador', st: 'ST Kikos' };
 // The snow save belongs to the PLAYER (user 12-17): after a death the new character plays the old
 // save under the old name, clan and avatar, and nothing is transferred. snow_identity (migration
@@ -501,9 +519,10 @@ const activeSql = (a = 'c') => `${a}.user_id IS NOT NULL AND COALESCE(${a}.is_hi
 
 // Board and clan totals also keep a RETIRED character's frozen save under its own name and clan
 // (user 12-17): a new character after a death starts a fresh save, nothing is transferred.
-// Hidden and admin-owned ones still never count. Nothing else (feed, gifts, name pools) uses this.
+// Hidden and admin-owned ones still never count, nor a player erased on request (services/userErasure.js).
+// Nothing else (feed, gifts, name pools) uses this.
 const scoredSql = (a = 'c') => `(${activeSql(a)} OR (${a}.user_id IS NULL AND ${a}.retired_user_id IS NOT NULL AND COALESCE(${a}.is_hidden, 0) = 0
-  AND NOT EXISTS (SELECT 1 FROM users snow_ru WHERE snow_ru.id = ${a}.retired_user_id AND snow_ru.role = 'admin')))`;
+  AND NOT EXISTS (SELECT 1 FROM users snow_ru WHERE snow_ru.id = ${a}.retired_user_id AND (snow_ru.role = 'admin' OR snow_ru.erased_at IS NOT NULL))))`;
 
 // The season: December to 8 January (Athens), user's call 12-14. Season Y
 // runs through 8 Jan Y+1 and closes at 00:00 Athens on 9 Jan (22:00 UTC on
@@ -528,8 +547,8 @@ const seasonFinished = (season, nowMs = Date.now()) => nowMs >= seasonEnd(season
 module.exports = {
   TOOLS, HELPERS, HELPER_IDS, UPGRADES, UPGRADE_BY_ID, BUFFS, ACHIEVEMENTS, GROWTH, MAX_CPS, CLICK_WINDOW_SECS, FIRST_CLICK_SECS,
   OFFLINE_CAP_SECS, GOLDEN_COOLDOWN_SECS, LUCKY_SECS, LUCKY_MIN, STARTER_GIFT, HUNGER_MAX, HUNGER_PER_CLICK, HUNGER_DECAY, BEAST_SECS, BEAST_CLICK,
-  BREACH_HALT_SECS, PRESTIGE_UNIT, PRESTIGE_BONUS, PERKS, PERK_BY_ID, hasPerk, perkRank, perkCost, keepShare, breachHaltSecs, luckySecs, buffProd, upgradePrice, offlineCap, startTool, prestigeNeed, repairPotency, noteNight, GIFT_MAX_SHARE, GIFT_MIN, GIFT_TAX, GIFT_COOLDOWN_SECS, HUNTER_TITHE, EVENT_MULT,
+  BREACH_HALT_SECS, PRESTIGE_UNIT, PRESTIGE_BONUS, PERKS, PERK_BY_ID, hungerPerClick, keptUpgrades, BUY_COUNTS, helperPriceN, hasPerk, perkRank, perkCost, keepShare, breachHaltSecs, luckySecs, buffProd, upgradePrice, offlineCap, startTool, prestigeNeed, repairPotency, noteNight, GIFT_MAX_SHARE, GIFT_MIN, GIFT_TAX, GIFT_COOLDOWN_SECS, HUNTER_TITHE, EVENT_MULT,
   toolAt, nextToolPrice, parseHelpers, parseList, parseStats, stat, bump, helperPrice, helperMult, prestigeFor, mult,
   perSec, perClick, buffActive, beastActive, halted, factorAt, eventDay, athens, produced, allowedClicks, hungerNow, feedHunger,
-  rollGolden, rollHunter, adventToday, adventPresent, checkAchievements, SECRET_IDS, LIVE, LIVE_MAX_MIN, STORM_MULT, STRIKE_DUES_SHARE, STRIKE_DUES_MIN, STRIKE_TIERS, strikePay, strikeActive, parseStrike, strikeRefund, RAIN_COOLDOWN_SECS, RAIN_LUCKY_SHARE, GOBLIN_CAP, GOBLIN_GAP_MS, GOBLIN_SECS, GOBLIN_MIN, liveActive, parseLive, secretCount, bloodBonus, seasonKey, seasonEnd, seasonOpen, seasonFinished, notePlay, activeSql, scoredSql, savedSql, notAdminSql, THYMIOS, CHARS_SQL,
+  rollGolden, rollHunter, adventToday, adventPresent, checkAchievements, SECRET_IDS, LIVE, LIVE_MAX_MIN, STORM_MULT, STRIKE_DUES_SHARE, STRIKE_DUES_MIN, STRIKE_TIERS, strikePay, strikeActive, parseStrike, strikeRefund, RAIN_COOLDOWN_SECS, RAIN_LUCKY_SHARE, GOBLIN_CAP, GOBLIN_GAP_MS, GOBLIN_SECS, GOBLIN_MIN, liveActive, parseLive, secretCount, bloodBonus, seasonKey, seasonEnd, seasonOpen, seasonFinished, notePlay, activeSql, scoredSql, savedSql, notAdminSql, THYMIOS, ESPA, CHARS_SQL,
 };

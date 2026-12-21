@@ -80,7 +80,8 @@ describe('snow game routes', () => {
 
   it("ΑΑΔΕ's cut (gift tax, will tax, piles left to it) lands in the balance of the admin named admin", async () => {
     const boss = await registerUser(app);
-    await pool.query("UPDATE users SET role='admin', display_name='admin' WHERE id=?", [boss.user.id]);
+    await pool.query("UPDATE users SET role='admin' WHERE id=?", [boss.user.id]);
+    g.ESPA.userId = boss.user.id; // ΕΣΠΑ is one user id
     const [d, e, f] = [await registerUser(app), await registerUser(app), await registerUser(app)];
     for (const [u, name] of [[d, 'Dora'], [e, 'Eli'], [f, 'Fotis']]) {
       await pool.query("INSERT INTO characters (user_id, name, clan, sheet) VALUES (?, ?, 'Toreador', '{}')", [u.user.id, name]);
@@ -189,6 +190,18 @@ describe('snow game routes', () => {
     const me = (await call(alice, 'GET', '/api/snow/me')).json();
     expect(me.away.secs).toBe(g.OFFLINE_CAP_SECS);
     expect(me.balance - before.balance).toBeCloseTo(0.1 * g.OFFLINE_CAP_SECS * before.mult, 0); // achievements add %
+  });
+
+  it('buys 10 helpers at once for the summed price, and refuses other amounts', async () => {
+    await pool.query('UPDATE snow_game g JOIN characters c ON c.id = g.character_id SET g.balance = 1e9 WHERE c.user_id = ?', [alice.user.id]);
+    const before = (await call(alice, 'GET', '/api/snow/me')).json();
+    const h = before.helpers.find((x) => x.id === 'ghoul');
+    expect(h.prices[10]).toBe(g.helperPriceN('ghoul', h.owned, 10));
+    const bought = (await call(alice, 'POST', '/api/snow/buy', { kind: 'helper', id: 'ghoul', count: 10 })).json();
+    expect(bought.helpers.find((x) => x.id === 'ghoul').owned).toBe(h.owned + 10);
+    expect(bought.balance).toBeCloseTo(before.balance - h.prices[10], 0);
+    expect((await call(alice, 'POST', '/api/snow/buy', { kind: 'helper', id: 'ghoul', count: 7 })).statusCode).toBe(400);
+    expect((await call(alice, 'POST', '/api/snow/buy', { kind: 'tool', count: 10 })).statusCode).toBe(400);
   });
 
   it('later golden flakes roll a buff or a lucky payout', async () => {

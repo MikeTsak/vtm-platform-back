@@ -867,9 +867,11 @@ function settle(ely, now, strike) {
       }
       ely.short = LEAVE_H / 2;
     }
-    // the gate: a knock every so often (sooner with a Postern), the visitor waits a while
+    // the gate: a knock every so often (sooner with a Postern), the visitor waits a while.
+    // A visitor still inside their wait is never swapped for the next knock (the UI promised "φεύγει σε X").
     if (t >= ely.gate.next) {
-      const id = pop(ely) < beds(ely) || ely.gate.k === 0 ? visitor(ely, ely.gate.k) : null;
+      const waiting = ely.gate.id && t < ely.gate.until;
+      const id = !waiting && (pop(ely) < beds(ely) || ely.gate.k === 0) ? visitor(ely, ely.gate.k) : null;
       ely.gate.k += 1;
       if (id) { ely.gate.id = id; ely.gate.until = ely.gate.next + GATE_WAIT * 60e3; }
       ely.gate.next += Math.max(GATE_FLOOR, GATE_MIN / (1 + fx.gate)) * 60e3;

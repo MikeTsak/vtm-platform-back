@@ -237,6 +237,42 @@ const JOBS = [
     },
   },
   {
+    // Σοφοκλέους Street Journal (services/snowPaper.js): after every Athens midnight while
+    // the snow stock market is open, the day's front page to the Discord news channel; once
+    // the market has closed and paid out (m.closed, set lazily by the first request after
+    // close_ms), the final edition instead. The latch is written before posting: a failed
+    // post is not retried (no duplicate pages), Admin > Snow "Send now" resends it.
+    name: 'snow-paper', label: 'Σοφοκλέους Street Journal', cron: '*/5 * * * *', boot: true, maxGapMin: 30,
+    async run() {
+      if (!process.env.DISCORD_BOT_TOKEN) return 'no Discord bot token';
+      const paper = require('../services/snowPaper');
+      let cfg = null;
+      try { cfg = JSON.parse((await getSetting('snow_market', '')) || 'null'); } catch { cfg = null; }
+      if (!cfg?.open_ms) return 'no market';
+      const [[row]] = await pool.query("SELECT JSON_VALUE(state, '$.closed') AS closed, JSON_VALUE(state, '$.created_ms') AS created FROM snow_market WHERE season = ?", [require('../services/snowGame').seasonKey()]);
+      if (!row) return 'no market';
+      let last = {};
+      try { last = JSON.parse((await getSettingStrict(paper.LATCH, '')) || '{}') || {}; } catch { last = {}; }
+      const closed = row.closed === 'true' || row.closed === '1';
+      const cut = paper.dayStart(Date.now());
+      if (closed) {
+        if (last.final) return 'final edition sent';
+      } else {
+        if (cut <= Number(row.created)) return 'the first night is still trading';
+        if (cfg.close_ms <= cut) return 'waiting for the close (final edition)';
+        if (last.key === paper.dateKey(cut - 1)) return 'sent tonight';
+      }
+      const ed = await paper.edition(pool, { cut, final: closed, getSetting });
+      if (!ed) return 'nothing to print';
+      // Gemini busy (503s happen): retry every 5 minutes for half an hour before printing the template words
+      const aiOff = ['true', '1'].includes(await getSetting('ai_disabled', 'false'));
+      if (!ed.wd.ai && !aiOff && !closed && Date.now() - cut < 30 * 60e3) return 'Gemini did not answer: retrying in 5 minutes';
+      await setSetting(paper.LATCH, JSON.stringify(ed.latch));
+      await paper.post(ed, { getSetting });
+      return `${closed ? 'final edition' : `issue ${ed.pg.issue}`} posted${ed.wd.ai ? '' : ' (template words)'}`;
+    },
+  },
+  {
     // Gzipped SQL dump to back/backups (scripts/backup-db.js), pruned past the
     // retention window. The newest dump on disk is the latch (shared by every
     // process; a pre-deploy backup counts too). Runs on schedule and 2 min after

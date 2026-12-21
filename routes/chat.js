@@ -12,6 +12,11 @@ const { uploadChatImage, storedUrl, canAccessChatMedia } = require('../services/
 const { messageInput } = require('../services/chatForward');
 const { callGeminiGenerate } = require('../services/ruleMasterService');
 
+// Admin logs show what an erasure blanked (services/userErasure.js): select
+// COALESCE(CONVERT(ec.original USING utf8mb4), <alias>.body) after this join.
+const erasedBody = (table, alias) =>
+  `LEFT JOIN erased_content ec ON ec.source_table = '${table}' AND ec.source_id = ${alias}.id AND ec.source_column = 'body'`;
+
 module.exports = async function (fastify, opts) {
   const { pool, log, authRequired, requireAdmin, moderateLimiter, uploadLimiter, sendPushNotification, sharp } = opts;
 
@@ -265,6 +270,7 @@ module.exports = async function (fastify, opts) {
       if (url) return reply.header('Cache-Control', 'private, max-age=86400').redirect(url);
 
       const { mime, size, data } = rows[0];
+      if (!data) return reply.status(404).send('Not found'); // erased on request (services/userErasure.js)
       reply.header('Content-Type', mime);
       reply.header('Content-Length', size);
       reply.header('Cache-Control', 'private, max-age=31536000');
@@ -377,7 +383,7 @@ module.exports = async function (fastify, opts) {
           SELECT m.id, m.body, m.created_at, m.type, m.attachment_id, COALESCE(c.name, u.display_name) AS name
             FROM chat_group_messages m
             LEFT JOIN users u ON u.id = m.sender_id
-            LEFT JOIN characters c ON c.user_id = u.id OR c.id = u.archived_character_id
+            LEFT JOIN characters c ON c.user_id = u.id OR (c.id = u.archived_character_id AND u.erased_at IS NULL)
            WHERE m.group_id = ? AND m.created_at > ?
            ORDER BY m.created_at DESC, m.id DESC LIMIT 400
         ) s ORDER BY created_at ASC, id ASC`, [groupId, since]);
@@ -468,7 +474,7 @@ module.exports = async function (fastify, opts) {
             r.attachment_id AS reply_attachment_id, COALESCE(rc.name, ru.display_name) AS reply_sender_name
       FROM chat_group_messages m
       LEFT JOIN users u ON m.sender_id = u.id
-      LEFT JOIN characters c ON c.user_id = u.id OR c.id = u.archived_character_id
+      LEFT JOIN characters c ON c.user_id = u.id OR (c.id = u.archived_character_id AND u.erased_at IS NULL)
       LEFT JOIN chat_group_messages r ON r.id = m.reply_to_id
       LEFT JOIN users ru ON ru.id = r.sender_id
       LEFT JOIN characters rc ON rc.user_id = r.sender_id
@@ -502,7 +508,7 @@ module.exports = async function (fastify, opts) {
       FROM chat_group_members cgm
       JOIN users u ON cgm.user_id = u.id
       -- A retired character keeps its seat through its archive account (0075).
-      LEFT JOIN characters c ON c.user_id = u.id OR c.id = u.archived_character_id
+      LEFT JOIN characters c ON c.user_id = u.id OR (c.id = u.archived_character_id AND u.erased_at IS NULL)
       WHERE cgm.group_id = ?
       ORDER BY COALESCE(c.name, u.display_name) ASC
     `, [groupId]);
@@ -787,9 +793,10 @@ module.exports = async function (fastify, opts) {
   fastify.get('/api/admin/chat/groups/messages/all', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
     try {
       const [messages] = await pool.query(`
-        SELECT cgm.*, med.mime AS attachment_mime
+        SELECT cgm.*, COALESCE(CONVERT(ec.original USING utf8mb4), cgm.body) AS body, med.mime AS attachment_mime
         FROM chat_group_messages cgm
         LEFT JOIN chat_media med ON cgm.attachment_id = med.id
+        ${erasedBody('chat_group_messages', 'cgm')}
       `);
       reply.send({ messages });
     } catch (e) {
@@ -802,12 +809,13 @@ module.exports = async function (fastify, opts) {
     try {
       const groupId = Number(req.params.id);
       const [messages] = await pool.query(`
-      SELECT m.id, m.sender_id, m.body, m.created_at,
+      SELECT m.id, m.sender_id, COALESCE(CONVERT(ec.original USING utf8mb4), m.body) AS body, m.created_at,
             m.attachment_id, m.edited,
             u.display_name, c.name as char_name, c.clan
       FROM chat_group_messages m
       LEFT JOIN users u ON m.sender_id = u.id
       LEFT JOIN characters c ON c.user_id = u.id OR c.id = u.archived_character_id
+      ${erasedBody('chat_group_messages', 'm')}
       WHERE m.group_id = ?
       ORDER BY m.created_at ASC
     `, [groupId]);
@@ -857,7 +865,7 @@ module.exports = async function (fastify, opts) {
         ) as unread_count,
         MAX(u.archived_character_id IS NOT NULL) AS is_archived
       FROM users u
-      LEFT JOIN characters c ON c.user_id = u.id OR c.id = u.archived_character_id
+      LEFT JOIN characters c ON c.user_id = u.id OR (c.id = u.archived_character_id AND u.erased_at IS NULL)
       WHERE (? = 1 OR u.id <> ?)
         -- A retired character (archive account, migration 0075) is listed only
         -- to those who talked with them: their old thread, read-only.
@@ -1036,7 +1044,7 @@ module.exports = async function (fastify, opts) {
         `SELECT u.archived_character_id, c.id AS char_id, c.is_deceased, c.is_left, c.is_missing,
                 CASE WHEN c.sheet IS NOT NULL AND (JSON_EXTRACT(c.sheet, '$.is_active') = false OR JSON_UNQUOTE(JSON_EXTRACT(c.sheet, '$.is_active')) IN ('false', '0')) THEN 1 ELSE 0 END AS is_char_deactivated
          FROM users u
-         LEFT JOIN characters c ON c.user_id = u.id OR c.id = u.archived_character_id
+         LEFT JOIN characters c ON c.user_id = u.id OR (c.id = u.archived_character_id AND u.erased_at IS NULL)
          WHERE u.id = ?`,
         [recipient_id]
       );
@@ -1413,7 +1421,7 @@ module.exports = async function (fastify, opts) {
       const me = Number(req.user.id);
       const admin = checkIsAdmin(req.user) ? 1 : 0;
       const name = (c, u) => `COALESCE(${c}.name, ${u}.display_name)`;
-      const wears = (c, u) => `LEFT JOIN characters ${c} ON ${c}.user_id = ${u}.id OR ${c}.id = ${u}.archived_character_id`;
+      const wears = (c, u) => `LEFT JOIN characters ${c} ON ${c}.user_id = ${u}.id OR (${c}.id = ${u}.archived_character_id AND ${u}.erased_at IS NULL)`;
       const [[dms], [groupMsgs], [npcMsgs]] = await Promise.all([
         pool.query(
           `SELECT 'chat_messages' AS message_table, m.id, m.body, m.attachment_id, m.created_at, s.created_at AS saved_at,
@@ -1945,7 +1953,7 @@ module.exports = async function (fastify, opts) {
                       COALESCE(c.name, u.display_name) AS sender_name, c.clan AS sender_clan
                FROM chat_group_messages m
                LEFT JOIN users u ON m.sender_id = u.id
-               LEFT JOIN characters c ON (c.user_id = u.id OR c.id = u.archived_character_id)
+               LEFT JOIN characters c ON (c.user_id = u.id OR (c.id = u.archived_character_id AND u.erased_at IS NULL))
                WHERE ${conv.where} AND m.is_pinned = 1
                ORDER BY m.pinned_at DESC, m.created_at DESC`;
       } else if (conv.kind === 'user') {
@@ -1954,7 +1962,7 @@ module.exports = async function (fastify, opts) {
                       COALESCE(c.name, u.display_name) AS sender_name, c.clan AS sender_clan
                FROM chat_messages m
                LEFT JOIN users u ON m.sender_id = u.id
-               LEFT JOIN characters c ON (c.user_id = u.id OR c.id = u.archived_character_id)
+               LEFT JOIN characters c ON (c.user_id = u.id OR (c.id = u.archived_character_id AND u.erased_at IS NULL))
                WHERE ${conv.where} AND m.is_pinned = 1
                ORDER BY m.pinned_at DESC, m.created_at DESC`;
       } else if (conv.kind === 'npc') {
@@ -1971,7 +1979,7 @@ module.exports = async function (fastify, opts) {
                FROM npc_messages m
                LEFT JOIN npcs n ON m.npc_id = n.id
                LEFT JOIN users u ON m.user_id = u.id
-               LEFT JOIN characters c ON (c.user_id = u.id OR c.id = u.archived_character_id)
+               LEFT JOIN characters c ON (c.user_id = u.id OR (c.id = u.archived_character_id AND u.erased_at IS NULL))
                WHERE ${conv.where} AND m.is_pinned = 1
                ORDER BY m.pinned_at DESC, m.created_at DESC`;
       }
@@ -1989,7 +1997,7 @@ module.exports = async function (fastify, opts) {
     try {
       const [messages] = await pool.query(
         `SELECT
-                cm.id, cm.body, cm.created_at, cm.attachment_id, cm.edited,
+                cm.id, COALESCE(CONVERT(ec.original USING utf8mb4), cm.body) AS body, cm.created_at, cm.attachment_id, cm.edited,
                 cm.read_at, cm.delivered_at,
                 med.mime AS attachment_mime,
                 s.id as sender_id, s.display_name as sender_name,
@@ -2000,9 +2008,11 @@ module.exports = async function (fastify, opts) {
             JOIN users s ON cm.sender_id = s.id
             JOIN users r ON cm.recipient_id = r.id
             LEFT JOIN chat_media med ON cm.attachment_id = med.id
-            -- An archive account (retired character, migration 0075) wears its character.
+            -- An archive account (retired character, migration 0075) wears its character,
+            -- erased or not: admins keep the story.
             LEFT JOIN characters cs ON cs.user_id = s.id OR cs.id = s.archived_character_id
             LEFT JOIN characters cr ON cr.user_id = r.id OR cr.id = r.archived_character_id
+            ${erasedBody('chat_messages', 'cm')}
             ORDER BY cm.created_at DESC`
       );
       log.adm('Admin fetched all chat messages', { count: messages.length });

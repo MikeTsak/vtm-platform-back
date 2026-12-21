@@ -138,6 +138,31 @@ describe('snow game rules', () => {
   });
 });
 
+describe('buying in bulk and the 12-21 perks', () => {
+  const P = (perks, o = {}) => ({ balance: 0, total: 0, tool: 0, prestige: 0, upgrades: [], achievements: [], stats: {}, perks, ...o, helpers: g.parseHelpers({ thinblood: 1 }) });
+  it('a bulk price is the sum of the single prices, perk discount included', () => {
+    expect(g.helperPriceN('ghoul', 3, 1)).toBe(g.helperPrice('ghoul', 3));
+    let sum = 0;
+    for (let k = 0; k < 10; k++) sum += g.helperPrice('ghoul', 3 + k, P(['helper_cheap']));
+    expect(g.helperPriceN('ghoul', 3, 10, P(['helper_cheap']))).toBe(sum);
+    expect(g.BUY_COUNTS).toEqual([1, 10, 20, 50, 100]);
+  });
+  it('each new perk changes exactly its own rule', () => {
+    const now = 1e12;
+    expect(g.startTool(P(['steak_start', 'blower_start']))).toBe(4);
+    expect(g.keepShare(P(['keep_helpers', 'keep_helpers_2', 'keep_helpers_3']))).toBe(0.3);
+    expect(g.offlineCap(P(['idle_24h', 'idle_48h']))).toBe(48 * 3600);
+    expect(g.hungerPerClick(P(['hunger_calm']))).toBeCloseTo(g.HUNGER_PER_CLICK * 0.7);
+    expect(g.hungerPerClick(P([]))).toBe(g.HUNGER_PER_CLICK);
+    const calm = P(['hunger_calm'], { hunger: 0, hunger_ms: now });
+    g.feedHunger(calm, 100, now);
+    expect(calm.hunger).toBeCloseTo(100 * g.HUNGER_PER_CLICK * 0.7);
+    const ups = ['ghoul:0', 'ghoul:1', 'ghoul:2', 'kotes:1', 'kotes:5'];
+    expect(g.keptUpgrades(P(['keep_upgrades'], { upgrades: ups }))).toEqual(['ghoul:0', 'ghoul:1', 'kotes:1']);
+    expect(g.keptUpgrades(P([], { upgrades: ups }))).toEqual([]);
+  });
+});
+
 describe('live bar names', () => {
   it('the Prince always goes by his surname; everyone else by first name', () => {
     const { first } = require('../services/snowFeed');

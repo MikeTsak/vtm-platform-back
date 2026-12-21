@@ -51,7 +51,7 @@ module.exports = fp(async function security(fastify) {
     methods: ['GET', 'PUT', 'POST', 'DELETE', 'OPTIONS', 'PATCH'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Cache-Control', 'Pragma', 'Expires', 'Idempotency-Key', 'X-Requested-With', 'Accept'],
     // Read by the front's retry handling (core/api.js), cross-origin.
-    exposedHeaders: ['X-Idempotent-Pending'],
+    exposedHeaders: ['X-Idempotent-Pending', 'X-Paper-Ai'], // X-Paper-Ai: Admin > Snow newspaper preview (Gemini words or the template)
   });
   fastify.after(() => pluginLoaded('cors'));
 

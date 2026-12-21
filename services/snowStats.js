@@ -320,8 +320,14 @@ async function casinoCards(pool, season, byId, award) {
 // The Christmas stock market (snow_market_trades): visible characters only (byId); never a Touchstone's name
 // (the trades table never stores one). net = what the market moved a player's board total by.
 async function marketCards(pool, season, byId, award) {
-  const [rows] = await pool.query('SELECT character_id, kind, ticker, snow, net, detail FROM snow_market_trades WHERE season = ?', [season]);
-  if (!rows.length) return null;
+  // ΕΣΠΑ (the admin, negative id, unlimited snow) is kept out of the floor's totals and counted on its own line
+  const own = `(character_id > 0 OR character_id = ${game.THYMIOS.id})`;
+  const [rows] = await pool.query(`SELECT character_id, kind, ticker, snow, net, detail FROM snow_market_trades WHERE season = ? AND ${own}`, [season]);
+  const [[espa]] = await pool.query(
+    `SELECT COUNT(*) AS trades, COALESCE(SUM(snow), 0) AS vol FROM snow_market_trades WHERE season = ? AND kind IN ('buy', 'sell') AND NOT ${own}`, [season]);
+  const [[gave]] = await pool.query(
+    `SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS snow FROM snow_gifts WHERE season = ? AND from_char < 0 AND from_char <> ${game.THYMIOS.id}`, [season]);
+  if (!rows.length && !Number(espa.trades) && !Number(gave.n)) return null;
   // bankruptcies live in the market's own state (one has no row of its own when nobody held the company)
   const [[mrow]] = await pool.query('SELECT state FROM snow_market WHERE season = ?', [season]);
   let state = {};
@@ -363,6 +369,8 @@ async function marketCards(pool, season, byId, award) {
       { label: 'Company headlines', value: num(events.length - crashes.length), sub: `${num(events.filter((e) => e.t && e.pct > 0).length)} up, ${num(events.filter((e) => e.t && e.pct < 0).length)} down` },
       { label: 'Crashes and rallies', value: num(crashes.length), sub: `${num(crashes.filter((e) => e.pct < 0).length)} crashes` },
       { label: 'ΑΑΔΕ took (5% of everything)', value: big(state.aade || 0) },
+      { label: 'ΕΣΠΑ traded', value: big(Number(espa.vol)), sub: `${num(Number(espa.trades))} trades, not in the totals above` },
+      { label: 'ΕΣΠΑ donated', value: big(Number(gave.snow)), sub: `${num(Number(gave.n))} gifts` },
     ]),
     award('snow.market.a.wolf', 'The Wolf of Σοφοκλέους', 'fa-crown', rank('net'), (n) => `up ${big(n)} on the board`),
     award('snow.market.a.crash', 'Bought high, sold low', 'fa-arrow-trend-down', rank('net', -1), (n) => `down ${big(-n)}`),

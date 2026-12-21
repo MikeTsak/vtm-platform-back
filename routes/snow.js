@@ -20,7 +20,7 @@ const { bannerEmitter } = require('../services/banner');
 const game = require('../services/snowGame');
 const { isAdmin } = require('../services/guards');
 const { buildSnowStats } = require('../services/snowStats');
-const { buildFeed } = require('../services/snowFeed');
+const { buildFeed, big } = require('../services/snowFeed');
 const casino = require('../services/snowCasino');
 const poker = require('../services/snowPoker');
 const bjm = require('../services/snowBlackjack');
@@ -28,6 +28,7 @@ const roulette = require('../services/snowRoulette');
 const carols = require('../services/snowCarols');
 const ely = require('../services/snowElysium');
 const mkt = require('../services/snowMarket');
+const paper = require('../services/snowPaper');
 const { parseSheet } = require('../utils/sheet');
 const crypto = require('crypto');
 
@@ -74,23 +75,25 @@ module.exports = async function (fastify, opts) {
         }
       }
     }
-    const [[me]] = ch ? [[null]] : await pool.query('SELECT display_name FROM users WHERE id = ?', [req.user.id]);
-    req.snow = me?.display_name === game.THYMIOS.st
+    const [[me]] = isAdmin(req.user) ? await pool.query('SELECT display_name FROM users WHERE id = ?', [req.user.id]) : [[null]];
+    // User #3 (the one the ΑΑΔΕ's cuts go to) trades on the stock market in the open, as ΕΣΠΑ (user 12-21); still unranked everywhere else.
+    const aade = req.user.id === game.ESPA.userId && isAdmin(req.user);
+    req.snow = !ch && me?.display_name === game.THYMIOS.st
       ? { season: game.seasonKey(), charId: game.THYMIOS.id, hidden: false } // plays and ranks as the NPC
       : ch
-      ? { season: game.seasonKey(), charId: playId, hidden: !!ch.is_hidden || isAdmin(req.user), admin: isAdmin(req.user) } // admin snow never ranks or counts
-      : { season: game.seasonKey(), charId: -req.user.id, hidden: true, practice: true };
+      ? { season: game.seasonKey(), charId: playId, hidden: !!ch.is_hidden || isAdmin(req.user), admin: isAdmin(req.user), aade } // admin snow never ranks or counts
+      : { season: game.seasonKey(), charId: -req.user.id, hidden: true, practice: true, aade };
     await pool.query('INSERT IGNORE INTO snow_game (season, character_id) VALUES (?, ?)', [req.snow.season, req.snow.charId]);
     gateCache.set(req.user.id, { at: Date.now(), snow: req.snow });
   };
   const gateCache = new Map(); // ponytail: grows by one entry per player; fine at this scale
-  // ΑΑΔΕ's cut (gift and will tax, piles left to it) is paid into the balance of the admin whose
-  // display name is "admin" (user's rule 12-15), on its own save: the character's if it has one, else
+  // ΑΑΔΕ's cut (gift and will tax, piles left to it) is paid into the balance of the admin ΕΣΠΑ,
+  // user #3 (was: the display name "admin", user's rule 12-15), on its own save: the character's if it has one, else
   // its practice row. Balance only: never the board total. Runs inside the payer's transaction (conn).
   async function payAade(conn, season, amount) {
     const cut = Math.floor(amount);
     if (!(cut >= 1)) return;
-    const [[a]] = await conn.query("SELECT id FROM users WHERE role = 'admin' AND display_name = 'admin' ORDER BY id LIMIT 1");
+    const [[a]] = await conn.query("SELECT id FROM users WHERE role = 'admin' AND id = ?", [game.ESPA.userId]);
     if (!a) return;
     const [[ch]] = await conn.query('SELECT id FROM characters WHERE user_id = ? ORDER BY id LIMIT 1', [a.id]);
     await conn.query(
@@ -334,7 +337,7 @@ module.exports = async function (fastify, opts) {
       buff: buff ? { kind: buff, name: game.BUFFS[buff].name, left_ms: s.buff_until_ms - now } : null,
       hunger: game.hungerNow(s, now),
       hunger_max: game.HUNGER_MAX,
-      hunger_per_click: game.HUNGER_PER_CLICK,
+      hunger_per_click: game.hungerPerClick(s),
       hunger_decay: game.HUNGER_DECAY,
       beast_ms: game.beastActive(s, now) ? s.beast_until_ms - now : 0,
       halt_ms: game.halted(s, now) ? s.halt_until_ms - now : 0,
@@ -357,7 +360,10 @@ module.exports = async function (fastify, opts) {
       next_tool_price: game.nextToolPrice(s.tool),
       helpers: game.HELPERS.map((h) => ({
         ...h, owned: s.helpers[h.id], price: game.helperPrice(h.id, s.helpers[h.id], s), mult: game.helperMult(h.id, s.upgrades),
+        // the whole price of buying 10, 20, 50 or 100 at once (the screen never works it out itself)
+        prices: Object.fromEntries(game.BUY_COUNTS.filter((n) => n > 1).map((n) => [n, game.helperPriceN(h.id, s.helpers[h.id], n, s)])),
       })),
+      buy_counts: game.BUY_COUNTS,
       // upgrades the player can see: bought, or unlocked by owning enough
       upgrades: game.UPGRADES
         .filter((u) => s.upgrades.includes(u.id) || s.helpers[u.helper] >= u.at)
@@ -375,6 +381,7 @@ module.exports = async function (fastify, opts) {
       my_rank: s.total > 0 && !ids.hidden ? Number(ahead) + 1 : null,
       hidden: ids.hidden, // a hidden character plays unranked
       practice: !!ids.practice, // admin without a character
+      aade: !!ids.aade, // ΕΣΠΑ: the admin with unlimited snow on the market and in gifts
       no_gossip: !!s.stats.no_gossip, // kept out of the news bar's made-up gossip
       casino: await casinoView(s, now),
       // Κάλαντα: only on a carol day, like the casino (nothing at all on other days)
@@ -417,7 +424,7 @@ module.exports = async function (fastify, opts) {
       ? { secs: Math.round(res.made.secs), amount: res.made.amount } : null;
     // Gifts not yet shown: who sent them (null for a secret admirer, never leaked), then marked seen.
     const [inbox] = await pool.query(
-      `SELECT gf.id, gf.landed, gf.will, gf.note, IF(gf.secret, NULL, c.name) AS from_name
+      `SELECT gf.id, gf.landed, gf.will, gf.note, IF(gf.secret, NULL, COALESCE(c.name, IF(gf.from_char < 0, 'ΕΣΠΑ', NULL))) AS from_name
          FROM snow_gifts gf LEFT JOIN ${game.CHARS_SQL} c ON c.id = gf.from_char
         WHERE gf.season = ? AND gf.to_char = ? AND gf.seen = 0 ORDER BY gf.id`,
       [req.snow.season, req.snow.charId]
@@ -444,13 +451,15 @@ module.exports = async function (fastify, opts) {
     return send(reply, req.snow, res, res.out ? { clicked: res.out.clicked, gain: res.out.gain, beast: res.out.beast } : {});
   });
 
-  // { kind: 'helper', id } | { kind: 'tool' } | { kind: 'upgrade', id }
+  // { kind: 'helper', id, count? } | { kind: 'tool' } | { kind: 'upgrade', id }; count is only for helpers, one of BUY_COUNTS
   fastify.post('/api/snow/buy', pre, async (req, reply) => {
     const { kind, id } = req.body || {};
+    const count = req.body?.count == null ? 1 : Number(req.body.count);
+    if (!game.BUY_COUNTS.includes(count) || (count > 1 && kind !== 'helper')) return reply.code(400).send({ error: 'Unknown amount.' });
     const res = await withRow(req.snow, (s) => {
       if (!s.unlocked) return LOCKED;
       let price;
-      if (kind === 'helper' && game.HELPER_IDS.has(id)) price = game.helperPrice(id, s.helpers[id], s);
+      if (kind === 'helper' && game.HELPER_IDS.has(id)) price = game.helperPriceN(id, s.helpers[id], count, s);
       else if (kind === 'tool') price = game.nextToolPrice(s.tool);
       else if (kind === 'upgrade' && game.UPGRADE_BY_ID.has(id)) {
         const u = game.UPGRADE_BY_ID.get(id);
@@ -464,7 +473,7 @@ module.exports = async function (fastify, opts) {
       s.log(kind, kind === 'tool' ? game.TOOLS[s.tool + 1]?.id : id, price);
       if (kind === 'tool') s.tool += 1;
       else if (kind === 'upgrade') s.upgrades.push(id);
-      else s.helpers[id] += 1;
+      else s.helpers[id] += count;
       return {};
     });
     return send(reply, req.snow, res);
@@ -573,6 +582,7 @@ module.exports = async function (fastify, opts) {
   fastify.post('/api/snow/diablerie', pre, async (req, reply) => {
     const toAade = req.body?.heir === 'aade'; // the whole pile to the tax office: same loss as no heir, but on the record
     const heir = toAade || req.body?.heir == null || req.body.heir === '' ? null : Number(req.body.heir);
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 200) : ''; // optional message with the will, same column as a gift's comment
     if (heir !== null) {
       if (req.snow.practice || req.snow.admin) return reply.code(403).send({ error: 'Storyteller snow stays with the Storytellers.' });
       if (!Number.isInteger(heir) || (heir <= 0 && heir !== game.THYMIOS.id) || heir === req.snow.charId) return reply.code(400).send({ error: 'Pick someone else.' });
@@ -594,8 +604,8 @@ module.exports = async function (fastify, opts) {
         );
         if (!r.affectedRows) return { fail: { code: 404, error: 'They have not found the snow game yet.' } };
         await conn.query(
-          'INSERT INTO snow_gifts (season, from_char, to_char, amount, landed, secret, will, at_utc) VALUES (?, ?, ?, ?, ?, 0, 1, ?)',
-          [req.snow.season, req.snow.charId, heir, left, landed, utc(now)]
+          'INSERT INTO snow_gifts (season, from_char, to_char, amount, landed, secret, will, note, at_utc) VALUES (?, ?, ?, ?, ?, 0, 1, ?, ?)',
+          [req.snow.season, req.snow.charId, heir, left, landed, note || null, utc(now)]
         );
         game.bump(s, 'wills');
         s.log('will', heir, left);
@@ -609,7 +619,7 @@ module.exports = async function (fastify, opts) {
       const keep = game.keepShare(s);
       const helpers = game.parseHelpers(Object.fromEntries(Object.entries(s.helpers).map(([id, n]) => [id, Math.floor(n * keep)])));
       Object.assign(s, {
-        prestige: next, blood: s.blood + (next - s.prestige), balance: 0, tool: game.startTool(s), helpers, upgrades: [],
+        prestige: next, blood: s.blood + (next - s.prestige), balance: 0, tool: game.startTool(s), helpers, upgrades: game.keptUpgrades(s),
         buff: null, buff_until_ms: null, hunger: 0, hunger_ms: now, beast_until_ms: null, halt_until_ms: null,
       });
       s.log('diablerie', next, s.total);
@@ -1561,13 +1571,18 @@ module.exports = async function (fastify, opts) {
       await marketSweep(season, true);
       return reply.code(409).send({ error: 'Η αγορά έκλεισε: ο Άγιος Κάιν μοίρασε τα δώρα.' });
     }
-    if (req.snow.hidden && ['found', 'follow'].includes(b.action)) return reply.code(403).send({ error: 'Ένας κρυφός χαρακτήρας δεν εμφανίζεται στο ταμπλό.' });
+    const unnamed = req.snow.hidden && !req.snow.aade; // ΕΣΠΑ (the admin) trades in the open
+    if (unnamed && ['found', 'follow'].includes(b.action)) return reply.code(403).send({ error: 'Ένας κρυφός χαρακτήρας δεν εμφανίζεται στο ταμπλό.' });
     const S = await marketSignals(season); // before withRow: never await the pool while holding its connection
-    const name = req.snow.hidden ? '' : await seatName(req.snow); // a hidden character trades unnamed: off the public board and feed
+    const name = unnamed ? '' : req.snow.aade ? 'ΕΣΠΑ' : await seatName(req.snow); // a hidden character trades unnamed: off the public board and feed
     const touch = b.action === 'gift' ? await touchstonesOf(req.snow, req.user.id) : null;
     let lk = null;
     const res = await withRow(req.snow, async (s, now, conn) => {
       if (!s.unlocked) return LOCKED;
+      // ΕΣΠΑ has unlimited snow (user 12-21, for chaos): trades run on a bottomless purse and its real
+      // balance (the ΑΑΔΕ's takings) is put back after, so nothing it does ever draws it down.
+      const kept = req.snow.aade ? s.balance : null;
+      if (kept !== null) s.balance = 1e15;
       marketTick(lk.m, S, now);
       const c = req.snow.charId;
       const fail = (error) => ({ fail: { code: 409, error } });
@@ -1668,6 +1683,7 @@ module.exports = async function (fastify, opts) {
       }
       await mktLog(conn, rows);
       await saveMarket(conn, season, lk);
+      if (kept !== null) s.balance = kept;
       return { ...out, owed, pend: pend.items.length ? { snow: pend.snow, net: pend.net } : null };
     }, { before: async (conn) => { lk = await lockMarket(conn, season, S); return lk; } });
     if (res.fail) return send(reply, req.snow, res);
@@ -1685,6 +1701,26 @@ module.exports = async function (fastify, opts) {
       busts: m?.busts || [],
       news: m?.news || [],
     };
+  });
+  // Σοφοκλέους Street Journal (services/snowPaper.js): preview tonight's page so far (?at=now) or
+  // last night's (?at=last), and post last night's (or the final edition) by hand.
+  fastify.get('/api/admin/snow/paper.png', adminOnly, async (req, reply) => {
+    const cut = req.query.at === 'now' ? Date.now() : paper.dayStart(Date.now());
+    const ed = await paper.edition(pool, { cut, ai: req.query.ai !== '0', getSetting });
+    if (!ed) return reply.code(404).send({ error: 'No market to print yet.' });
+    return reply.header('Cache-Control', 'no-store').header('X-Paper-Ai', ed.wd.ai ? '1' : '0').type('image/png').send(ed.png);
+  });
+  fastify.post('/api/admin/snow/paper/send', adminOnly, async (req, reply) => {
+    const cut = paper.dayStart(Date.now());
+    const ed = await paper.edition(pool, { cut, ai: req.body?.ai !== false, getSetting });
+    if (!ed) return reply.code(404).send({ error: 'No edition to send yet.' });
+    await setSetting(paper.LATCH, JSON.stringify(ed.latch));
+    try {
+      await paper.post(ed, { getSetting });
+    } catch (e) {
+      return reply.code(502).send({ error: `Discord: ${e.message}` });
+    }
+    return { ok: true, issue: ed.pg.issue, final: ed.pg.final, title: ed.wd.title, ai: !!ed.wd.ai };
   });
   fastify.post('/api/admin/snow/market', adminOnly, async (req, reply) => {
     const b = req.body || {};
@@ -1835,7 +1871,13 @@ module.exports = async function (fastify, opts) {
     const [feed, g, days, cdays, mcfg] = await Promise.all([buildFeed(pool, req.snow), goalNow(), casinoDays(), carolDays(), marketCfg()]);
     if (mktTrading(mcfg, Date.now())) {
       // the market's own headlines among the others: companies only, never who traded
-      const hl = mkt.headlines(await readMarket(req.snow.season), Date.now());
+      const m = await readMarket(req.snow.season);
+      const now = Date.now();
+      // ... except ΕΣΠΑ (the admin, named on purpose): its last moves of the hour come first
+      const verb = { buy: 'αγόρασε', sell: 'πούλησε', bond: 'αγόρασε ομόλογο' };
+      const espa = (m?.feed || []).filter((f) => f.name === 'ΕΣΠΑ' && verb[f.kind] && now - f.ms < 3600e3).slice(0, 2)
+        .map((f) => `Χρηματιστήριο: το ΕΣΠΑ ${verb[f.kind]} ${f.t} για ${big(f.snow)} χιόνι.`);
+      const hl = [...espa, ...mkt.headlines(m, now)];
       feed.lines = feed.lines.flatMap((l, i) => (hl[i] ? [hl[i], l] : [l])).concat(hl.slice(feed.lines.length));
     }
     if (cdays.includes(game.athens(Date.now()).date)) {
@@ -2013,14 +2055,15 @@ module.exports = async function (fastify, opts) {
     const amount = Math.floor(Number(req.body?.amount));
     const secret = req.body?.secret === true; // secret admirer: the receiver is never shown who
     const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 200) : ''; // optional comment shown to the receiver
-    if (req.snow.practice || req.snow.admin) return reply.code(403).send({ error: 'Storyteller snow stays with the Storytellers.' });
+    const espa = !!req.snow.aade; // ΕΣΠΑ gives any amount, any time, untaxed, out of nothing (user 12-21)
+    if ((req.snow.practice || req.snow.admin) && !espa) return reply.code(403).send({ error: 'Storyteller snow stays with the Storytellers.' });
     if (!Number.isInteger(to) || (to <= 0 && to !== game.THYMIOS.id) || to === req.snow.charId) return reply.code(400).send({ error: 'Pick someone else.' }); // Θύμιος (ST Kikos) sends and receives like a player; other admins do neither (user 12-15)
-    if (!Number.isFinite(amount) || amount < game.GIFT_MIN) return reply.code(400).send({ error: `Send at least ${game.GIFT_MIN} snow.` });
+    if (!Number.isFinite(amount) || amount < game.GIFT_MIN || (espa && amount > 1e15)) return reply.code(400).send({ error: `Send at least ${game.GIFT_MIN} snow.` });
     const res = await withRow(req.snow, async (s, now, conn) => {
       if (!s.unlocked) return LOCKED;
-      if ((Number(s.stats.gift_ms) || 0) + game.GIFT_COOLDOWN_SECS * 1000 > now) return { fail: { code: 429, error: 'One gift an hour.' } };
-      if (amount > Math.floor(s.balance * game.GIFT_MAX_SHARE)) return { fail: { code: 409, error: `You can send at most ${Math.round(game.GIFT_MAX_SHARE * 100)}% of your snow.` } };
-      const landed = Math.floor(amount * (1 - game.GIFT_TAX));
+      if (!espa && (Number(s.stats.gift_ms) || 0) + game.GIFT_COOLDOWN_SECS * 1000 > now) return { fail: { code: 429, error: 'One gift an hour.' } };
+      if (!espa && amount > Math.floor(s.balance * game.GIFT_MAX_SHARE)) return { fail: { code: 409, error: `You can send at most ${Math.round(game.GIFT_MAX_SHARE * 100)}% of your snow.` } };
+      const landed = espa ? amount : Math.floor(amount * (1 - game.GIFT_TAX));
       const [r] = await conn.query(
         `UPDATE snow_game g JOIN ${game.CHARS_SQL} c ON c.id = g.character_id
             SET g.balance = g.balance + ?
@@ -2028,10 +2071,12 @@ module.exports = async function (fastify, opts) {
         [landed, req.snow.season, to]
       );
       if (!r.affectedRows) return { fail: { code: 404, error: 'They have not found the snow game yet.' } };
-      s.balance -= amount;
-      s.stats.gift_ms = now;
-      game.bump(s, 'gifts');
-      s.log(secret ? 'gift_secret' : 'gift', to, amount); // a secret admirer never reaches the news bar ("X sent someone snow" would name them)
+      if (!espa) { // ΕΣΠΑ's gifts leave no trace in its save: no balance, no hourly clock, no gift count, no news line
+        s.balance -= amount;
+        s.stats.gift_ms = now;
+        game.bump(s, 'gifts');
+        s.log(secret ? 'gift_secret' : 'gift', to, amount); // a secret admirer never reaches the news bar ("X sent someone snow" would name them)
+      }
       await conn.query(
         'INSERT INTO snow_gifts (season, from_char, to_char, amount, landed, secret, note, at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         [req.snow.season, req.snow.charId, to, amount, landed, secret ? 1 : 0, note || null, utc(now)]

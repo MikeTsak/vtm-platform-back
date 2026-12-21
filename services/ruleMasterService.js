@@ -73,12 +73,7 @@ try {
   log.err('Failed loading antagonistsAndEntities.json', e);
 }
 
-const CANDIDATE_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.5-flash',
-  'gemini-flash-latest',
-  'gemini-3.8-flash',
-];
+const { GEMINI_MODELS: CANDIDATE_MODELS, THINKING_TOKENS } = require('../utils/geminiModels');
 
 const BOOK_FILE_MAP = {
   'Corebook': 'Vampire-the-Masquerade-1.pdf',
@@ -358,14 +353,14 @@ function retrieveGroundedContext(query) {
 /**
  * Query Google Generative AI models with automatic fallback.
  */
-async function callGeminiGenerate(prompt, systemInstruction, history = [], maxTokens = 1000, timeoutMs = 10000) {
+async function callGeminiGenerate(prompt, systemInstruction, history = [], maxTokens = 1000, timeoutMs = 10000, { temperature = 0.2, source = 'rule-master', json = false } = {}) {
   const apiKey = process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error('Google Generative AI API key is not configured in environment variables');
   }
 
   await assertAiEnabled();
-  checkAndRecordAiBudget('rule-master');
+  checkAndRecordAiBudget(source);
 
   // Format multi turn conversation contents for Gemini API
   const formattedContents = [];
@@ -413,9 +408,10 @@ async function callGeminiGenerate(prompt, systemInstruction, history = [], maxTo
       const payload = {
         contents: formattedContents,
         generationConfig: {
-          temperature: 0.2,
-          maxOutputTokens: maxTokens,
-          topP: 0.8
+          temperature,
+          maxOutputTokens: maxTokens + THINKING_TOKENS,
+          topP: 0.8,
+          ...(json ? { responseMimeType: 'application/json' } : {}),
         }
       };
 

@@ -475,6 +475,17 @@ describe('rush, incidents, the gate, the Haven, merits, flaws, the day', () => {
     e.settle(b, 2 * H);
     expect(b.gate.k).toBeGreaterThan(3);
   });
+  it('the gate: a waiting visitor is never swapped for the next knock before their wait is up', () => {
+    const a = fresh('gate');
+    a.res.water = 200; a.res.food = 200; a.res.power = 200;
+    e.settle(a, 60e3);
+    const id = a.gate.id;
+    const until = a.gate.until;
+    a.gate.next = 120e3; // the next knock comes long before the wait ends
+    e.settle(a, 5 * 60e3);
+    expect(a.gate.id).toBe(id);
+    expect(a.gate.until).toBe(until);
+  });
   it('the Haven rating: floors capped, raised with residents and snow; Cell and Laboratory want ••', () => {
     const a = fresh();
     a.unlocked = Object.keys(e.TYPES);

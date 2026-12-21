@@ -18,7 +18,7 @@ describe('the Christmas stock market', () => {
     process.env.SNOW_CACHE_MS = '0'; // the market's times are read fresh (the test writes the setting directly)
     pool = await setupTestDatabase();
     await truncateAll();
-    for (const t of ['snow_game', 'snow_activity', 'snow_events', 'snow_market', 'snow_market_trades']) await pool.query(`DELETE FROM ${t}`);
+    for (const t of ['snow_game', 'snow_activity', 'snow_events', 'snow_market', 'snow_market_trades', 'snow_gifts']) await pool.query(`DELETE FROM ${t}`);
     app = buildTestApp(pool);
     await app.ready();
     ann = await registerUser(app);
@@ -89,12 +89,28 @@ describe('the Christmas stock market', () => {
     await pool.query("UPDATE users SET role='admin' WHERE id=?", [admin.user.id]);
     const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: admin.email, password: admin.password } });
     admin.cookie = login.cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-    await pool.query("UPDATE users SET display_name = 'admin' WHERE id = ?", [admin.user.id]);
+    require('../services/snowGame').ESPA.userId = admin.user.id; // ΕΣΠΑ is one user id (3 on prod)
     // no character: the ΑΑΔΕ's cut lands in the admin's practice row
     const aadeBal = async () => Number((await pool.query('SELECT balance FROM snow_game WHERE character_id = ?', [-admin.user.id]))[0][0]?.balance || 0);
     const aade0 = await aadeBal();
     await as(ann)('POST', '/api/snow/market', { action: 'buy', t: 'GANG', snow: 1e7 });
     expect((await aadeBal()) - aade0).toBeCloseTo(1e7 * 0.05, -1); // the ΑΑΔΕ's account
+    // the admin trades in the open, as ΕΣΠΑ (not as an unnamed hidden player)
+    await pool.query('UPDATE snow_game SET balance = 1e9, total = 1e9 WHERE character_id = ?', [-admin.user.id]);
+    expect((await as(admin)('POST', '/api/snow/market', { action: 'buy', t: 'TORE', snow: 1e6 })).statusCode).toBe(200);
+    expect((await as(bob)('GET', '/api/snow/market')).json().market.board.map((b) => b.name)).toContain('ΕΣΠΑ');
+    expect((await as(bob)('GET', '/api/snow/market')).json().market.feed.map((f) => f.name)).toContain('ΕΣΠΑ'); // Τελευταίες κινήσεις
+    expect((await as(bob)('GET', '/api/snow/feed')).json().lines.some((l) => l.includes('το ΕΣΠΑ αγόρασε TORE'))).toBe(true); // the news bar
+    // unlimited: a 1e12 buy on a 5-snow purse goes through and the purse is untouched
+    await pool.query('UPDATE snow_game SET balance = 5 WHERE character_id = ?', [-admin.user.id]);
+    expect((await as(admin)('POST', '/api/snow/market', { action: 'buy', t: 'TORE', snow: 1e12 })).statusCode).toBe(200);
+    expect(await aadeBal()).toBe(5);
+    // and gifts: any amount, untaxed, free, from ΕΣΠΑ on the receiver's gift card
+    const bobBal = Number((await row(bob)).balance);
+    expect((await as(admin)('POST', '/api/snow/gift', { to: (await pool.query('SELECT id FROM characters WHERE user_id = ?', [bob.user.id]))[0][0].id, amount: 3e9 })).statusCode).toBe(200);
+    expect(Number((await row(bob)).balance) - bobBal).toBeGreaterThanOrEqual(3e9);
+    expect(await aadeBal()).toBe(5);
+    expect((await as(bob)('GET', '/api/snow/me')).json().gifts[0]).toMatchObject({ from: 'ΕΣΠΑ', landed: 3e9 });
     const bd = (await as(ann)('POST', '/api/snow/market', { action: 'bond', t: 'GANG', snow: 1e7 })).json();
     expect(bd.bond).toMatchObject({ t: 'GANG', amt: 1e7 });
     const ins = (await as(ann)('POST', '/api/snow/market', { action: 'insure', t: 'GANG' })).json();
@@ -140,5 +156,8 @@ describe('the Christmas stock market', () => {
     const sec = st.sections.find((x) => x && x.id === 'market');
     expect(sec.cards.length).toBeGreaterThan(2);
     expect(JSON.stringify(sec)).not.toContain('Λένα');
+    const tile = (label) => JSON.stringify(sec).match(new RegExp(`"label":"${label}"[^}]*?"value":"([^"]+)"`))?.[1];
+    expect(tile('ΕΣΠΑ donated')).toMatch(/^3/); // its 3e9 gift
+    expect(tile('Trades')).toBe('4'); // ann buy+sell, bob buy, ann GANG buy: ΕΣΠΑ's two buys are left out
   });
 });
