@@ -36,6 +36,7 @@ beforeAll(async () => {
   await pool.query("INSERT INTO rumors (author_id, title, body) VALUES (?, 'Rumor title', 'rumor body')", [player.user.id]);
   // Livia forwarded his DM into the group; he wrote in a domain's codex and held a division.
   await pool.query("INSERT INTO chat_group_messages (group_id, sender_id, body, forwarded_from) VALUES (?, ?, 'the secret plan', 'Marcus')", [groupId, other.user.id]);
+  await pool.query('DELETE FROM domain_codex_entries WHERE division = 9901'); // survives truncateAll
   await pool.query("INSERT INTO domain_codex_entries (division, user_id, character_id, text) VALUES (9901, ?, ?, 'codex note')", [player.user.id, charId]);
   await pool.query('DELETE FROM domain_claims WHERE division = 9901');
   await pool.query("INSERT INTO domain_claims (division, owner_character_id, owner_name, color) VALUES (9901, ?, 'Marcus', '#aa0000')", [charId]);
@@ -62,7 +63,7 @@ describe('POST /api/admin/users/:id/erase', () => {
     expect(again.statusCode).toBe(409);
   });
 
-  it('shows other players the placeholder, never the text or the character name', async () => {
+  it('shows other players the placeholder, never the text; chat keeps the character in play by name', async () => {
     const dm = await req(other, 'GET', `/api/chat/history/${archiveId}`);
     expect(dm.statusCode).toBe(200);
     expect(dm.body).toContain(REMOVED);
@@ -72,10 +73,13 @@ describe('POST /api/admin/users/:id/erase', () => {
     const group = await req(other, 'GET', `/api/chat/groups/${groupId}/history`);
     expect(group.body).not.toContain('group whisper');
     expect(group.body).not.toContain('the secret plan'); // Livia's forwarded copy
-    expect(group.body).not.toContain('Marcus');
+    const groupMsgs = JSON.parse(group.body).messages;
+    expect(groupMsgs.find((m) => m.sender_id === archiveId)).toMatchObject({ char_name: 'Marcus', body: REMOVED });
+    expect(groupMsgs.some((m) => m.forwarded_from === 'Marcus')).toBe(false); // the copy's label goes with its text
 
-    const contacts = await req(other, 'GET', '/api/chat/users');
-    expect(contacts.body).not.toContain('Marcus');
+    // Marcus died before the erasure: a past contact by its fate, still under its name.
+    const contacts = JSON.parse((await req(other, 'GET', '/api/chat/users')).body).users;
+    expect(contacts.find((u) => u.id === archiveId)).toMatchObject({ char_name: 'Marcus', is_archived: false, is_deceased: true, is_active: false });
 
     const [[rumor]] = await pool.query('SELECT title, body FROM rumors WHERE author_id = ?', [player.user.id]);
     expect(rumor).toEqual({ title: REMOVED, body: REMOVED });

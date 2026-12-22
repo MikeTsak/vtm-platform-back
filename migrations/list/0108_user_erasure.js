@@ -1,6 +1,6 @@
 // back/migrations/list/0108_user_erasure.js
 // Migration 0108: erasing a player on request (GDPR), services/userErasure.js.
-//   users.erased_at   set on the erased account and on its characters' archive
+//   users.erased_at   set on the erased account and on its older characters' archive
 //                     accounts. Chat stops joining such an account to its
 //                     character, so players see the placeholder name there; the
 //                     court hierarchy reads characters directly and keeps it.

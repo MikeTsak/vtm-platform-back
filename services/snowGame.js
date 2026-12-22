@@ -451,6 +451,9 @@ const ACHIEVEMENTS = [
   { id: 'hunted', secret: true, name: 'Θήραμα', desc: 'Lose to the Hunter 5 times.', test: (s) => stat(s, 'hunter_losses') >= 5 },
   { id: 'claws_only', secret: true, name: 'Με τα Νύχια', desc: 'Clear a million snow without a single helper.', test: (s) => s.total >= 1e6 && helperTotal(s) === 0 && !(Number(s.prestige) > 0) }, // Diablerie empties helpers: not this
   { id: 'carol_perfect', secret: true, name: 'Χρυσό Τρίγωνο', desc: 'Play a whole carol without missing a single tile.', test: (s) => stat(s, 'carol_perfect') >= 1 },
+  // Κάλαντα παρέα (12-22): carol_parts = the parts besides the melody played to a C or better; carol_answers = παρέες answered at your door
+  { id: 'carol_band', secret: true, name: 'Όλη η Ορχήστρα', desc: 'Play the τρίγωνο, the bass and the second voice in Κάλαντα.', test: (s) => Array.isArray(s.stats?.carol_parts) && s.stats.carol_parts.length >= 3 },
+  { id: 'carol_host', secret: true, name: 'Ανοιχτή Πόρτα', desc: 'Answer 5 παρέες that sang at your door.', test: (s) => stat(s, 'carol_answers') >= 5 },
   { id: 'long_sleep', secret: true, name: 'Ύπνος του Δικαίου', desc: 'Stay away long enough that your helpers stop working.', test: (s) => stat(s, 'long_sleep') >= 1 },
 ];
 const SECRET_IDS = new Set(ACHIEVEMENTS.filter((a) => a.secret).map((a) => a.id));

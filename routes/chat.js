@@ -11,6 +11,12 @@ const {
 const { uploadChatImage, storedUrl, canAccessChatMedia } = require('../services/chatMedia');
 const { messageInput } = require('../services/chatForward');
 const { callGeminiGenerate } = require('../services/ruleMasterService');
+const { erasedInPlayAccount } = require('../services/userErasure');
+
+// A retired character's archive account (migration 0075): out of play, its
+// thread history only. Not the one a GDPR-erased player had in play: chat keeps
+// that a contact in play, under its name, until the story ends it (user 12-22).
+const retiredAccount = (u) => `(${u}.archived_character_id IS NOT NULL AND NOT ${erasedInPlayAccount(u)})`;
 
 // Admin logs show what an erasure blanked (services/userErasure.js): select
 // COALESCE(CONVERT(ec.original USING utf8mb4), <alias>.body) after this join.
@@ -44,11 +50,10 @@ module.exports = async function (fastify, opts) {
     return rows.length ? id : null;
   }
 
-  // The ids that are real accounts: a retired character's archive account
-  // (migration 0075) is never seated in a group.
+  // The ids a group may seat: never a retired character's archive account.
   async function liveUserIds(ids, db = pool) {
     if (!ids.length) return [];
-    const [rows] = await db.query('SELECT id FROM users WHERE id IN (?) AND archived_character_id IS NULL', [ids]);
+    const [rows] = await db.query(`SELECT u.id FROM users u WHERE u.id IN (?) AND NOT ${retiredAccount('u')}`, [ids]);
     const live = new Set(rows.map(r => r.id));
     return ids.filter(id => live.has(id));
   }
@@ -504,7 +509,7 @@ module.exports = async function (fastify, opts) {
       const [members] = await pool.query(`
       SELECT u.id, u.display_name, c.name as char_name, c.clan,
              c.camarilla_titles AS titles, c.status AS court_status, c.is_hidden,
-             (u.archived_character_id IS NOT NULL) AS is_archived, c.is_deceased
+             ${retiredAccount('u')} AS is_archived, c.is_deceased
       FROM chat_group_members cgm
       JOIN users u ON cgm.user_id = u.id
       -- A retired character keeps its seat through its archive account (0075).
@@ -863,16 +868,16 @@ module.exports = async function (fastify, opts) {
           FROM chat_messages 
           WHERE sender_id = u.id AND recipient_id = ? AND read_at IS NULL
         ) as unread_count,
-        MAX(u.archived_character_id IS NOT NULL) AS is_archived
+        ${retiredAccount('u')} AS is_archived
       FROM users u
       LEFT JOIN characters c ON c.user_id = u.id OR (c.id = u.archived_character_id AND u.erased_at IS NULL)
       WHERE (? = 1 OR u.id <> ?)
         -- A retired character (archive account, migration 0075) is listed only
         -- to those who talked with them: their old thread, read-only.
-        AND (u.archived_character_id IS NULL OR EXISTS (
+        AND (NOT ${retiredAccount('u')} OR EXISTS (
           SELECT 1 FROM chat_messages
            WHERE (sender_id = u.id AND recipient_id = ?) OR (sender_id = ? AND recipient_id = u.id)))
-      GROUP BY u.id, u.display_name, u.role
+      GROUP BY u.id, u.display_name, u.role, u.archived_character_id
       ORDER BY 
         unread_count DESC,   -- Unread first
         last_message_at DESC, -- Then most recent
@@ -1041,7 +1046,7 @@ module.exports = async function (fastify, opts) {
       }
       // A retired character's archive account or an out-of-play character reads nothing.
       const [[to]] = await pool.query(
-        `SELECT u.archived_character_id, c.id AS char_id, c.is_deceased, c.is_left, c.is_missing,
+        `SELECT ${retiredAccount('u')} AS is_retired, c.id AS char_id, c.is_deceased, c.is_left, c.is_missing,
                 CASE WHEN c.sheet IS NOT NULL AND (JSON_EXTRACT(c.sheet, '$.is_active') = false OR JSON_UNQUOTE(JSON_EXTRACT(c.sheet, '$.is_active')) IN ('false', '0')) THEN 1 ELSE 0 END AS is_char_deactivated
          FROM users u
          LEFT JOIN characters c ON c.user_id = u.id OR (c.id = u.archived_character_id AND u.erased_at IS NULL)
@@ -1050,7 +1055,7 @@ module.exports = async function (fastify, opts) {
       );
       if (!to) return reply.status(404).send({ error: 'Recipient not found' });
         const isTilemachos = Number(recipient_id) === 2 || Number(to.char_id) === 34;
-        if (to.archived_character_id || to.is_deceased || to.is_left || to.is_missing || to.is_char_deactivated || isTilemachos) {
+        if (to.is_retired || to.is_deceased || to.is_left || to.is_missing || to.is_char_deactivated || isTilemachos) {
           return reply.status(409).send({ error: 'This character is no longer in play' });
         }
         // A block stops new messages both ways, and says so openly (user's choice).
@@ -1545,11 +1550,11 @@ module.exports = async function (fastify, opts) {
       const me = Number(req.user.id);
       const other = Number(req.body?.user_id);
       if (!other || other === me) return reply.status(400).send({ error: 'Choose someone to block.' });
-      const [[target]] = await pool.query('SELECT id, role, archived_character_id FROM users WHERE id = ?', [other]);
+      const [[target]] = await pool.query(`SELECT u.id, u.role, ${retiredAccount('u')} AS is_retired FROM users u WHERE u.id = ?`, [other]);
       if (!target) return reply.status(404).send({ error: 'Not found' });
       // A Storyteller's line can never be cut; a retired character writes nothing anyway.
       if (checkIsAdmin(target)) return reply.status(400).send({ error: 'Storytellers cannot be blocked.' });
-      if (target.archived_character_id) return reply.status(400).send({ error: 'That character is no longer on SchreckNet.' });
+      if (target.is_retired) return reply.status(400).send({ error: 'That character is no longer on SchreckNet.' });
 
       await pool.query('INSERT IGNORE INTO chat_blocks (blocker_id, blocked_id) VALUES (?, ?)', [me, other]);
       log.adm('Chat block', { blocker_id: me, blocked_id: other });

@@ -3,7 +3,8 @@
 // Erasing a player on request (GDPR), migration 0108. The user's decision
 // (12-21): the database keeps everything for the Storytellers, but nothing of
 // it is ever served to a player or court user again. Their characters stay
-// (retired) and keep their name only in the court hierarchy. Everything they
+// (retired); the one in play keeps its name in the court hierarchy and in chat
+// (user 12-22), older ones keep it only in the court. Everything they
 // wrote or showed (DMs, group messages and forwarded copies of them, rumors,
 // news, domain codex, downtimes, the domains map's previous owner) is blanked
 // to REMOVED in the live rows, and every image (portraits, chat images, rumor
@@ -16,7 +17,9 @@
 // Players see the placeholder because the live rows hold it: no read path has
 // to remember to mask (tests/userErasure.test.js sweeps every GET route).
 // Chat names: chat joins an archive account to its character only while
-// erased_at IS NULL (routes/chat.js, npcChat.js, services/chatForward.js).
+// erased_at IS NULL (routes/chat.js, npcChat.js, services/chatForward.js), so
+// the in-play character's archive account is left unstamped: chat keeps it a
+// contact in play, under its name, until the story ends it (erasedInPlayAccount).
 //
 // Private comms (NPC threads, ST emails, notes, drafts, premonitions) stay as
 // they are: only the erased account could read them.
@@ -25,6 +28,13 @@ const { retireCharacter } = require('./characterRetirement');
 const { deleteCdnAsset } = require('../utils/cdnMedia');
 
 const REMOVED = '[meta: removed after request from user]';
+
+// The character (alias c) a GDPR-erased player had in play: eraseUser stamps
+// the login's erased_at with its retired_at. It stays a court member and a chat
+// contact until the story ends it (routes/camarilla.js, routes/chat.js).
+const ERASED_IN_PLAY = 'EXISTS (SELECT 1 FROM users eu WHERE eu.id = c.retired_user_id AND eu.erased_at = c.retired_at)';
+// The same, for that character's archive account (alias u).
+const erasedInPlayAccount = (u) => `EXISTS (SELECT 1 FROM characters c WHERE c.id = ${u}.archived_character_id AND ${ERASED_IN_PLAY})`;
 
 // [table, row key, owner column, owned by 'accounts' (the login and its
 // characters' archive accounts) or 'chars' (its characters), { column: value it is blanked to }]
@@ -117,8 +127,12 @@ async function eraseUser(conn, userId) {
     }
   }
 
-  // Archive accounts stop wearing the character's name in chat.
-  await conn.query('UPDATE users SET display_name = ?, erased_at = NOW() WHERE id IN (?) AND id <> ?', [REMOVED, accounts, userId]);
+  // Older characters' archive accounts stop wearing their name in chat; the
+  // one in play keeps it (user 12-22).
+  await conn.query(
+    'UPDATE users SET display_name = ?, erased_at = NOW() WHERE id IN (?) AND id <> ? AND archived_character_id <> ?',
+    [REMOVED, accounts, userId, current ? current.id : 0]
+  );
   // The login itself: no way back in ('!' is no bcrypt hash), every session ended.
   await conn.query(
     `UPDATE users SET email = ?, display_name = ?, password_hash = '!', role = 'user', discord_id = NULL,
@@ -203,4 +217,4 @@ const ERASED_ITEMS_SQL = `SELECT id, source_table, source_id, source_column, era
        IF(${BINARY}, LENGTH(original), NULL) AS bytes
   FROM erased_content WHERE user_id = ? ORDER BY source_table, source_id, id`;
 
-module.exports = { eraseUser, archiveImages, REMOVED, ERASED_ITEMS_SQL };
+module.exports = { eraseUser, archiveImages, REMOVED, ERASED_ITEMS_SQL, ERASED_IN_PLAY, erasedInPlayAccount };

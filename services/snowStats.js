@@ -392,9 +392,15 @@ async function marketCards(pool, season, byId, award) {
 // only (byId); doors only the visible ones today (carolHosts), so a hidden NPC never shows.
 async function carolCards(pool, season, byId, award, doors, WHEN) {
   const [runs] = await pool.query(
-    `SELECT character_id, host, song, speed, grade, hits, tiles, encore, score, perfect, reward, first_treat, again, orn_new, expired,
+    `SELECT character_id, host, song, speed, part, grade, hits, tiles, encore, score, perfect, reward, first_treat, again, orn_new, expired,
             DATE_FORMAT(started_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS s, DATE_FORMAT(ended_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS e
-       FROM snow_carol_runs WHERE season = ? ORDER BY started_at, id`, [season]);
+       FROM snow_carol_runs WHERE season = ? AND practice = 0 ORDER BY started_at, id`, [season]); // practice is tracked, never counted
+  // the παρέες (12-22): how many sang together, how the doors answered
+  const [grp] = await pool.query(
+    `SELECT g.solo, g.answer, g.answered_by, (SELECT COUNT(*) FROM snow_carol_parts p WHERE p.group_id = g.id AND p.done_at IS NOT NULL) AS voices,
+            (SELECT COALESCE(SUM(p.treat), 0) FROM snow_carol_parts p WHERE p.group_id = g.id) AS treat
+       FROM snow_carol_groups g WHERE g.season = ?`, [season]);
+  const [[prac]] = await pool.query('SELECT COUNT(*) AS n FROM snow_carol_runs WHERE season = ? AND practice = 1', [season]);
   const mine = runs.filter((r) => byId.has(r.character_id));
   if (!mine.length) return null;
   const doorName = new Map(doors.map((d) => [d.key, d.name]));
@@ -412,7 +418,7 @@ async function carolCards(pool, season, byId, award, doors, WHEN) {
     return per.get(id);
   };
   const hosts = new Map(); // door key -> { visits, singers, snow }
-  const songs = new Map(), grades = new Map(), speeds = new Map(), perNight = new Map();
+  const songs = new Map(), grades = new Map(), speeds = new Map(), perNight = new Map(), partsSung = new Map();
   const grid = Array.from({ length: 7 }, () => Array(24).fill(0));
   let sung = 0, left = 0, treats = 0, encoreNotes = 0, perfects = 0, secs = 0, firstSong = null, firstS = null, firstPerfect = null;
   for (const r of mine) {
@@ -444,6 +450,7 @@ async function carolCards(pool, season, byId, award, doors, WHEN) {
     const sk = String(r.song).startsWith('h:') ? 'own' : r.song;
     songs.set(sk, (songs.get(sk) || 0) + 1);
     grades.set(r.grade, (grades.get(r.grade) || 0) + 1);
+    partsSung.set(r.part || 'melody', (partsSung.get(r.part || 'melody') || 0) + 1);
     speeds.set(Number(r.speed), (speeds.get(Number(r.speed)) || 0) + 1);
     perNight.set(t.day, (perNight.get(t.day) || 0) + 1);
     grid[t.dow][t.hour] += 1;
@@ -468,6 +475,20 @@ async function carolCards(pool, season, byId, award, doors, WHEN) {
       { label: 'Perfect songs', value: num(perfects), sub: 'not one note missed' },
       { label: 'Encore notes', value: num(encoreNotes), sub: '"Ξανά!"' },
     ]),
+    tiles('snow.carols.parea', 'Παρέες', (() => {
+      const sung = grp.filter((g) => Number(g.voices) > 0);
+      const together = sung.filter((g) => Number(g.voices) > 1);
+      const by = (f) => num(sung.filter(f).length);
+      return [
+        { label: 'Performances', value: num(sung.length), sub: `${num(together.length)} by a παρέα of 2+` },
+        { label: 'Full παρέες', value: by((g) => Number(g.voices) >= 4), sub: 'all four parts' },
+        { label: 'Doors opened', value: by((g) => g.answer === 'open' || g.answer === 'encore'), sub: `${by((g) => g.answer === 'encore')} asked for more` },
+        { label: 'Doors shut', value: by((g) => g.answer === 'shut') },
+        { label: 'Answered by the host', value: by((g) => g.answered_by === 'host'), sub: `${by((g) => g.answered_by === 'auto')} answered themselves` },
+        { label: 'Door treats', value: big(sung.reduce((t, g) => t + Number(g.treat || 0), 0)) },
+        { label: 'Practice songs', value: num(Number(prac.n) || 0), sub: 'never paid' },
+      ];
+    })()),
     award('snow.carols.a.best', 'Υψηλότερο σκορ', 'fa-crown', rank((p) => p.best),
       (n, e) => `${num(n)} points, ${songName(e.p.bestRun.song)} at ${speedName(e.p.bestRun.speed)}`),
     award('snow.carols.a.most', 'Δεν σταματάει να τραγουδάει', 'fa-bell', rank((p) => p.sung), (n) => `${num(n)} songs`),
@@ -497,6 +518,7 @@ async function carolCards(pool, season, byId, award, doors, WHEN) {
         : `${door} · left mid-song · ${WHEN.format(Date.parse(r.s))}` };
     })),
     bars('snow.carols.songs', 'Which carols', [...songs].sort((a, b) => b[1] - a[1]).map(([k, n]) => ({ label: k === 'own' ? "Haven owners' own songs" : songName(k), value: n })), 'songs'),
+    bars('snow.carols.parts', 'Which parts', carols.PARTS.filter((x) => partsSung.get(x.id)).map((x) => ({ label: x.name, value: partsSung.get(x.id) })), 'songs'),
     bars('snow.carols.grades', 'Grades', ['S', 'A', 'B', 'C', 'F'].filter((g) => grades.get(g)).map((g) => ({ label: g, value: grades.get(g) })), 'songs'),
     bars('snow.carols.speeds', 'Speeds', [...speeds].sort((a, b) => a[0] - b[0]).map(([i, n]) => ({ label: speedName(i), value: n })), 'songs'),
     bars('snow.carols.who', 'Songs per caroller', rank((p) => p.sung).slice(0, 15).map((e) => ({ label: e.c.name, user: e.c.user, value: e.n })), 'songs'),

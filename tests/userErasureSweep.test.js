@@ -3,7 +3,8 @@
 // user or a visitor: the whole app is built and EVERY GET route is called, with
 // every id that belongs to the erased person, and no response may carry their
 // text, images, real name or email. The character name may appear only in the
-// court hierarchy (and the Harpy's boon ledger). Admins still reach every original.
+// court hierarchy (and the Harpy's boon ledger) and in chat, where the character
+// stays in play (user 12-22). Admins still reach every original.
 //
 // Positive control: a second player, not erased, gets the very same rows with
 // their own marker, and the same sweep must find each of them. A surface the
@@ -21,7 +22,8 @@ const CHAR_NAME = /velkaris/i;
 const CONTROL = /kvw-[a-z]+/gi; // the control player's markers
 // Where the court keeps the name: the hierarchy and the Harpy's boon ledger
 // (Storyteller-recorded court records, which a player's own export includes).
-const COURT_ROUTES = /^\/api\/(camarilla|court|boons|users\/me\/export)/;
+// Chat too: the character in play stays a contact there under its name (user 12-22).
+const COURT_ROUTES = /^\/api\/(camarilla|court|boons|users\/me\/export|chat\/)/;
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1]);
 
 let pool, app;
@@ -181,7 +183,8 @@ async function sweep(who) {
       if (res.statusCode === 429) hits.push({ url, why: 'rate limited: would hide a leak' });
       if (at >= 0) hits.push({ url, why: 'erased content', near: text.slice(Math.max(0, at - 120), at + 40) });
       if (IDENTITY.test(text)) hits.push({ url, why: 'real identity' });
-      const nameAt = text.search(CHAR_NAME);
+      // The home page's recent chats list it by name too (chat, user 12-22).
+      const nameAt = text.replace(/"partnerName":"[^"]*"/g, '').search(CHAR_NAME);
       if (nameAt >= 0 && !COURT_ROUTES.test(route)) hits.push({ url, why: 'character name outside the court', near: text.slice(Math.max(0, nameAt - 160), nameAt + 40) });
     }));
   }
@@ -227,7 +230,19 @@ describe('after an erasure', () => {
       for (const fate of ['is_deceased', 'is_left', 'is_missing', 'is_exiled', 'is_bloodhunted']) expect(entry[fate]).toBeFalsy();
     });
 
-  it('chat reactions keep the glyph and count, never who reacted', async () => {
+  it('chat keeps the character in play: a contact under its name, not a past one, and reachable', async () => {
+    const contacts = JSON.parse((await get(other, '/api/chat/users')).body).users;
+    expect(contacts.find((u) => u.id === erased.archive)).toMatchObject({ char_name: 'Velkaris', is_archived: false, is_active: true, avatar_url: null });
+    // Listed to everyone, like any character in play, not only to those who wrote to it.
+    const forCourt = JSON.parse((await get(court, '/api/chat/users')).body).users;
+    expect(forCourt.find((u) => u.id === erased.archive)).toMatchObject({ char_name: 'Velkaris', is_active: true });
+    const sent = await app.inject({
+      method: 'POST', url: '/api/chat/messages', headers: { cookie: other.cookie }, payload: { recipient_id: erased.archive, body: 'Still there?' },
+    });
+    expect(sent.statusCode).toBeLessThan(300);
+  });
+
+  it('chat reactions keep the glyph and count; the reactor shows as the character, never the person', async () => {
     const res = await app.inject({
       method: 'POST', url: '/api/chat/messages/reactions/batch', headers: { cookie: other.cookie },
       payload: { table: 'chat_messages', ids: [erased.reply, controlIds.reply] },
@@ -235,8 +250,7 @@ describe('after an erasure', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body).toMatch(/Kvw-name/);
     expect(res.body).toContain('fire');
-    expect(res.body).toContain(REMOVED);
-    expect(res.body).not.toMatch(CHAR_NAME);
+    expect(res.body).toMatch(CHAR_NAME); // chat keeps the character in play by name (user 12-22)
     expect(res.body).not.toMatch(IDENTITY);
     const news = await get(other, `/api/news/${controlIds.news}/reactions`);
     expect(news.body).toContain(REMOVED);

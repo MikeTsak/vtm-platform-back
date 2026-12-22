@@ -53,6 +53,6 @@ describe('/api/push/settings', () => {
 
   it('returns every category, effective', async () => {
     const res = await app.inject({ method: 'GET', url: '/api/push/settings', headers: { cookie: player.cookie } });
-    expect(JSON.parse(res.body)).toEqual({ chat: false, mail: false, notes: false, downtimes: false, court: true, character: false, system: false });
+    expect(JSON.parse(res.body)).toEqual({ chat: false, mail: false, notes: false, downtimes: false, court: true, character: false, system: false, snow: false });
   });
 });

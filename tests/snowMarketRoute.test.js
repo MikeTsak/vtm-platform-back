@@ -13,8 +13,10 @@ const as = (u) => (method, url, payload) => app.inject({ method, url, payload, h
 const row = async (u) => (await pool.query('SELECT g.balance, g.total, g.stats FROM snow_game g JOIN characters c ON c.id = g.character_id WHERE c.user_id = ?', [u.user.id]))[0][0];
 const setMarket = (open, close) => setSetting('snow_market', JSON.stringify({ open_ms: open, close_ms: close }));
 
+let prevCacheMs;
 describe('the Christmas stock market', () => {
   beforeAll(async () => {
+    prevCacheMs = process.env.SNOW_CACHE_MS;
     process.env.SNOW_CACHE_MS = '0'; // the market's times are read fresh (the test writes the setting directly)
     pool = await setupTestDatabase();
     await truncateAll();
@@ -31,7 +33,7 @@ describe('the Christmas stock market', () => {
     for (const u of [ann, bob]) await as(u)('GET', '/api/snow/me');
     await pool.query('UPDATE snow_game SET balance = 1e9, total = 1e9');
   });
-  afterAll(async () => { delete process.env.SNOW_CACHE_MS; await setSetting('snow_market', ''); await setSetting('snow_enabled', 'false'); await app.close(); await teardownTestDatabase(); });
+  afterAll(async () => { if (prevCacheMs === undefined) delete process.env.SNOW_CACHE_MS; else process.env.SNOW_CACHE_MS = prevCacheMs; /* another file in this process may rely on it */ await setSetting('snow_market', ''); await setSetting('snow_enabled', 'false'); await app.close(); await teardownTestDatabase(); });
 
   it('is invisible before it opens', async () => {
     expect((await as(ann)('GET', '/api/snow/market')).statusCode).toBe(404);

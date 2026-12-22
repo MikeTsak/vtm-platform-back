@@ -55,6 +55,7 @@ const PUSH_CATEGORIES = {
   court: 'system',     // domain claims, Blood Hunts, boons, feeding incidents in your domain
   character: 'system', // discipline access, ghoul upkeep, hunt evidence, coterie dormancy
   system: null,        // Storyteller broadcasts
+  snow: null,          // the snow game: κάλαντα at your door (off for everyone until switched on)
 };
 
 function parseSettings(raw) {

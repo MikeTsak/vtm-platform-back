@@ -10,9 +10,8 @@ const coterieLifecycle = require('../services/coterieLifecycle');
 // its fate: the dead, the departed, the missing, the exiled, the hunted. One
 // retired with no fate flag is left off, or it would read as a living member.
 const RETIRED_WITH_FATE = '(c.is_deceased = 1 OR c.is_left = 1 OR c.is_missing = 1 OR c.is_exiled = 1 OR c.is_bloodhunted = 1)';
-// The character a GDPR-erased player had in play stays a member until the story
-// ends it (services/userErasure.js stamps erased_at with its retired_at).
-const ERASED_IN_PLAY = 'EXISTS (SELECT 1 FROM users eu WHERE eu.id = c.retired_user_id AND eu.erased_at = c.retired_at)';
+// The character a GDPR-erased player had in play stays a member until the story ends it.
+const { ERASED_IN_PLAY } = require('../services/userErasure');
 
 module.exports = async function (fastify, opts) {
   const { pool, log, authRequired, requireAdmin } = opts;
