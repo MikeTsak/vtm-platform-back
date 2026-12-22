@@ -43,4 +43,13 @@ function hasPremonitionPower(rawSheet) {
   return false;
 }
 
-module.exports = { parseSheet, hasPremonitionPower };
+// Total Retainers dots on a character's own sheet. Creation saves entries
+// without an id, hence the name match. Mirrored in front RetainersView.jsx.
+function retainerDots(rawSheet) {
+  const sheet = parseSheet(rawSheet);
+  return [sheet.advantages?.merits, sheet.backgrounds].filter(Array.isArray).flat()
+    .filter((e) => e && (e.id === 'backgrounds_retainers__retainers' || String(e.name || '').trim().toLowerCase() === 'retainers'))
+    .reduce((sum, e) => sum + (Number(e.dots) || 0), 0);
+}
+
+module.exports = { parseSheet, hasPremonitionPower, retainerDots };

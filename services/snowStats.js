@@ -6,19 +6,12 @@
 // admin practice saves (negative character_id, no characters row) never show.
 const game = require('./snowGame');
 const carols = require('./snowCarols');
+const { big } = require('../utils/bigNumber');
 const { award: baseAward, hero, tiles, bars, columns, list, section, num, athens } = require('./adminStats');
 
 // Clicks and play time only exist from this deploy on (stats.clicks / play_s).
 const COUNTING_SINCE = '14 Dec 2026';
 
-const BIG = [[1e33, 'decillion'], [1e30, 'nonillion'], [1e27, 'octillion'], [1e24, 'septillion'], [1e21, 'sextillion'],
-  [1e18, 'quintillion'], [1e15, 'quadrillion'], [1e12, 'trillion'], [1e9, 'billion'], [1e6, 'million']];
-function big(n) {
-  n = Number(n) || 0;
-  if (n >= 1e36) return n.toExponential(2);
-  for (const [v, name] of BIG) if (n >= v) return `${(Math.floor((n / v) * 100) / 100).toLocaleString('en-US')} ${name}`;
-  return Math.floor(n).toLocaleString('en-US');
-}
 function hours(secs) {
   const m = Math.round(secs / 60);
   return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')} min`;
@@ -150,6 +143,8 @@ async function buildSnowStats(pool, now = new Date(), opts = {}) {
   const { buildHavenStats } = require('./snowHavenStats'); // here, not at the top: it requires this file
   const haven = (await buildHavenStats(pool, now, opts.strikeId || null)).sections;
 
+  const grass = await grassCards(pool, season, now, award, WHEN);
+
   const sections = [
     section('season', `Χειμώνας ${season}`, 'fa-moon', [
       hero('snow.total', 'Χιόνι που φτυαρίστηκε στην Αθήνα', big(sum('total')),
@@ -218,6 +213,7 @@ async function buildSnowStats(pool, now = new Date(), opts = {}) {
     ...haven, // the Haven right after the casino (user 12-18)
     market,
     kalanda,
+    grass,
   ].filter((sec) => sec?.cards.length);
 
   return { season, season_ends: ends.toISOString(), period_label: `Season ${season} · ${DAY.format(new Date())}`, players: players.length, sections };
@@ -527,4 +523,54 @@ async function carolCards(pool, season, byId, award, doors, WHEN) {
   ]);
 }
 
-module.exports = { buildSnowStats, big };
+// The grass day (25 December, routes/snow.js /api/snow/grass): everyone who touched grass, most first,
+// with their helpers' work up to `nowMs`, or to the end of the day once it is over.
+async function grassPlayers(pool, season, nowMs) {
+  const [rows] = await pool.query(
+    `SELECT g.character_id, g.stats, c.name, c.user_id
+       FROM snow_game g JOIN ${game.CHARS_SQL} c ON c.id = g.character_id
+      WHERE g.season = ? AND JSON_VALUE(g.stats, '$.grass') > 0 AND ${game.scoredSql()}`,
+    [season]
+  );
+  const until = Math.min(nowMs, Date.parse(`${season}-12-26T00:05:00+02:00`));
+  return rows.map((r) => {
+    const s = { stats: game.parseStats(r.stats) };
+    game.growGrass(s, until);
+    return { id: r.character_id, name: r.name, user: r.user_id > 0 ? r.user_id : null, grass: game.stat(s, 'grass'), tool: game.stat(s, 'grass_tool'),
+      clicks: game.stat(s, 'grass_clicks'), play: game.stat(s, 'grass_play_s'), crew: game.GRASS_HELPERS.map((h) => game.grassOwned(s, h.id)) };
+  }).sort((a, b) => b.grass - a.grass || a.id - b.id);
+}
+async function grassCards(pool, season, now, award, WHEN) {
+  const all = (await grassPlayers(pool, season, now.getTime())).map((p) => ({ ...p, hired: p.crew.reduce((a, b) => a + b, 0) }));
+  if (!all.length) return null;
+  const sum = (k) => all.reduce((a, p) => a + p[k], 0);
+  const ranked = (k) => all.filter((p) => p[k] > 0).sort((a, b) => b[k] - a[k]).map((p) => ({ c: { name: p.name, clan: null, user: p.user }, n: p[k] }));
+  // who bought each thing first, visible characters only
+  const [evs] = await pool.query(
+    `SELECT ref, character_id, DATE_FORMAT(at_utc, '%Y-%m-%dT%H:%i:%sZ') AS at FROM snow_events
+      WHERE season = ? AND kind IN ('grass_tool', 'grass_helper') ORDER BY at_utc, id`, [season]);
+  const byId = new Map(all.map((p) => [p.id, p]));
+  const firsts = new Map();
+  for (const e of evs) if (byId.has(e.character_id) && !firsts.has(e.ref)) firsts.set(e.ref, e);
+  return section('grass', 'Go touch some grass', 'fa-seedling', [
+    hero('snow.g.total', 'Blades of grass touched on Christmas Day', big(sum('grass')), `by ${num(all.length)} ${all.length === 1 ? 'vampire' : 'vampires'} who went outside, technically`),
+    tiles('snow.g.tiles', 'The grass day', [
+      { label: 'Touches', value: num(sum('clicks')) },
+      { label: 'Time on the lawn', value: hours(sum('play')) },
+      { label: 'Helpers hired', value: num(sum('hired')) },
+    ]),
+    award('snow.g.champ', 'Touched the most grass', 'fa-crown', ranked('grass'), (n) => `${big(n)} blades`),
+    award('snow.g.hands', 'Greenest fingers', 'fa-burst', ranked('clicks'), (n) => `${num(n)} touches`),
+    list('snow.g.board', 'Most grass', all.slice(0, 15).map((p) => ({ name: p.name, user: p.user, value: big(p.grass) }))),
+    bars('snow.g.clicks', 'Touches', ranked('clicks').slice(0, 15).map((e) => ({ label: e.c.name, user: e.c.user, value: e.n })), 'touches'),
+    bars('snow.g.play', 'Minutes on the lawn', ranked('play').slice(0, 15).map((e) => ({ label: e.c.name, user: e.c.user, value: Math.round(e.n / 60) })), 'min'),
+    bars('snow.g.helpers', 'Who was hired to graze', game.GRASS_HELPERS.map((h, i) => ({ label: h.name, value: all.reduce((a, p) => a + p.crew[i], 0) })).filter((h) => h.value), 'hired'),
+    bars('snow.g.tools', 'What they cut it with', game.GRASS_TOOLS.map((t, i) => ({ label: t.name, value: all.filter((p) => p.tool === i).length })).filter((t) => t.value), 'players'),
+    list('snow.g.firsts', 'First to get each one', [...game.GRASS_TOOLS, ...game.GRASS_HELPERS].filter((x) => firsts.has(x.id)).map((x) => {
+      const e = firsts.get(x.id), p = byId.get(e.character_id);
+      return { name: p.name, user: p.user, value: `${x.name} · ${WHEN.format(Date.parse(e.at))}` };
+    })),
+  ]);
+}
+
+module.exports = { buildSnowStats, grassPlayers, big };

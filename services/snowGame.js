@@ -261,6 +261,19 @@ const parseStats = (raw) => { const o = parseJson(raw, {}); return o && typeof o
 const stat = (s, k) => Number(s.stats?.[k]) || 0;
 const bump = (s, k, by = 1) => { s.stats[k] = stat(s, k) + by; };
 
+// The grass save lives in stats: grass (ever touched, the board), grass_spent, grass_tool, grass_h
+// (helpers owned), grass_ms (settled up to), grass_clicks, grass_play_s.
+const grassOwned = (s, id) => Number(s.stats.grass_h?.[id]) || 0;
+const grassPrice = (s, h) => Math.ceil(h.price * GROWTH ** grassOwned(s, h.id));
+const grassRate = (s) => GRASS_HELPERS.reduce((a, h) => a + h.rate * grassOwned(s, h.id), 0);
+const grassTouch = (s) => GRASS_TOOLS[stat(s, 'grass_tool')].per + Math.floor(grassRate(s) * GRASS_TOUCH_SHARE);
+// Adds what the helpers cut since the last settle.
+function growGrass(s, nowMs) {
+  const since = stat(s, 'grass_ms');
+  if (since && nowMs > since) bump(s, 'grass', grassRate(s) * (nowMs - since) / 1000);
+  s.stats.grass_ms = Math.max(since, nowMs);
+}
+
 // `s` (optional): the save, for the helper_cheap perk
 const helperPrice = (id, owned, s = null) => {
   const h = HELPERS.find((x) => x.id === id);
@@ -327,6 +340,33 @@ function athens(ms) {
   return { date: `${p.year}-${p.month}-${p.day}`, md: `${p.month}-${p.day}`, month: Number(p.month), day: Number(p.day), hour: Number(p.hour), dayStart: ms - intoDay };
 }
 const eventDay = (nowMs) => EVENT_DAYS.includes(athens(nowMs).md);
+
+// 25 December only (user 12-22): the snow game is closed, go touch some grass. Players collect
+// grass (stats.grass) and every snow route but that one is shut (routes/snow.js `closed`). Both ends
+// sit at 00:05, so a Κάλαντα song started just before midnight on the 24th can still finish.
+// SNOW_GRASS=true shows it on any day (a local look), =false never (tests/setup/env.js).
+const GRASS_DAY = '12-25';
+// What the grass buys (user 12-22): blades per touch, bought in order. The front has one icon per id.
+const GRASS_TOOLS = [
+  { id: 'hand', name: 'Bare Hands', per: 1, price: 0 },
+  { id: 'scissors', name: 'Nail Scissors', per: 2, price: 50 },
+  { id: 'shears', name: "The Sheriff's Shears", per: 5, price: 400 },
+  { id: 'scythe', name: "The Hecata's Good Scythe", per: 15, price: 3000 },
+  { id: 'goat', name: 'A Goat from Parnitha', per: 50, price: 20000 },
+  { id: 'mower', name: "The Prince's Lawnmower", per: 200, price: 150000 },
+];
+// Helpers graze on their own, window open or not, and all day long: no away cap, it is one day.
+const GRASS_HELPERS = [
+  { id: 'rabbit', name: 'A Very Hungry Rabbit', lore: 'Animalism 1. It was already hungry.', rate: 0.5, price: 25 },
+  { id: 'ghoul', name: 'A Ghoul with a Rake', lore: 'Christmas Day, double pay. Double of zero.', rate: 3, price: 250 },
+  { id: 'sheep', name: 'Sheep on the Acropolis', lore: 'The Ministry of Culture has questions.', rate: 15, price: 2500 },
+  { id: 'gangrel', name: 'A Gangrel, Grazing', lore: 'Says it is a Protean thing. Nobody asked.', rate: 80, price: 20000 },
+  { id: 'robot', name: 'A Robot Mower with Fangs', lore: 'Tremere firmware. Do not update it.', rate: 400, price: 150000 },
+  { id: 'garden', name: 'The National Garden, Unsupervised', lore: 'The turtles are in charge now.', rate: 2500, price: 1200000 },
+];
+const GRASS_TOUCH_SHARE = 0.02; // a touch also takes 2% of what the helpers cut in a second
+const grassDay = (nowMs) => athens(nowMs - 5 * 60e3).md === GRASS_DAY;
+const grassNow = (nowMs = Date.now()) => (process.env.SNOW_GRASS ? process.env.SNOW_GRASS === 'true' : grassDay(nowMs));
 
 // How production is scaled at an instant: 0 while helpers are stopped, x7 in a
 // Frenzy, x2 on an event day.
@@ -444,7 +484,7 @@ const ACHIEVEMENTS = [
   { id: 'carol_boat_25', name: 'Φωταγωγημένο Καραβάκι', desc: 'Light 25 lights on your καραβάκι (sing well at 25 different doors).', test: (s) => Array.isArray(s.stats?.carol_orn) && s.stats.carol_orn.length >= 25 },
   // Secret: hidden until earned; each adds to the Diablerie bonus, not the badge bonus.
   { id: 'night_owl', secret: true, name: 'Κουκουβάγια', desc: 'Play between 03:00 and 05:00.', test: (s, t) => [3, 4].includes(athens(t).hour) },
-  { id: 'xmas_day', secret: true, name: 'Χριστούγεννα στο Φτυάρι', desc: 'Play on Christmas Day.', test: (s, t) => athens(t).md === '12-25' },
+  { id: 'xmas_day', secret: true, name: 'Χριστούγεννα στο Φτυάρι', desc: 'Play on Christmas Day.', test: (s, t) => athens(t).md === '12-25' || !!stat(s, 'grass_xmas') },
   { id: 'new_year', secret: true, name: 'Πρώτη Φτυαριά', desc: 'Play in the first hour of the New Year.', test: (s, t) => { const d = athens(t); return d.md === '01-01' && d.hour === 0; } },
   { id: 'kotes_13', secret: true, name: 'Δεκατρείς Κότες', desc: 'Own exactly 13 Κότες.', test: (s) => s.helpers.kotes === 13 },
   { id: 'santa', secret: true, name: 'Ο Αληθινός Άγιος Βασίλης', desc: 'Send 10 gifts.', test: (s) => stat(s, 'gifts') >= 10 },
@@ -552,6 +592,6 @@ module.exports = {
   OFFLINE_CAP_SECS, GOLDEN_COOLDOWN_SECS, LUCKY_SECS, LUCKY_MIN, STARTER_GIFT, HUNGER_MAX, HUNGER_PER_CLICK, HUNGER_DECAY, BEAST_SECS, BEAST_CLICK,
   BREACH_HALT_SECS, PRESTIGE_UNIT, PRESTIGE_BONUS, PERKS, PERK_BY_ID, hungerPerClick, keptUpgrades, BUY_COUNTS, helperPriceN, hasPerk, perkRank, perkCost, keepShare, breachHaltSecs, luckySecs, buffProd, upgradePrice, offlineCap, startTool, prestigeNeed, repairPotency, noteNight, GIFT_MAX_SHARE, GIFT_MIN, GIFT_TAX, GIFT_COOLDOWN_SECS, HUNTER_TITHE, EVENT_MULT,
   toolAt, nextToolPrice, parseHelpers, parseList, parseStats, stat, bump, helperPrice, helperMult, prestigeFor, mult,
-  perSec, perClick, buffActive, beastActive, halted, factorAt, eventDay, athens, produced, allowedClicks, hungerNow, feedHunger,
+  perSec, perClick, buffActive, beastActive, halted, factorAt, eventDay, grassDay, grassNow, GRASS_TOOLS, GRASS_HELPERS, grassOwned, grassPrice, grassRate, grassTouch, growGrass, athens, produced, allowedClicks, hungerNow, feedHunger,
   rollGolden, rollHunter, adventToday, adventPresent, checkAchievements, SECRET_IDS, LIVE, LIVE_MAX_MIN, STORM_MULT, STRIKE_DUES_SHARE, STRIKE_DUES_MIN, STRIKE_TIERS, strikePay, strikeActive, parseStrike, strikeRefund, RAIN_COOLDOWN_SECS, RAIN_LUCKY_SHARE, GOBLIN_CAP, GOBLIN_GAP_MS, GOBLIN_SECS, GOBLIN_MIN, liveActive, parseLive, secretCount, bloodBonus, seasonKey, seasonEnd, seasonOpen, seasonFinished, notePlay, activeSql, scoredSql, savedSql, notAdminSql, THYMIOS, ESPA, CHARS_SQL,
 };

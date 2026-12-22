@@ -5,7 +5,7 @@ const { withSetOnceDates, notifyNewDates, newDatesMessage, validateSheetDates, R
 const { keepTrackers, ghoulTrackers } = require('../services/ghoulTrackers');
 const { DEFAULT_DISABLED_CLANS } = require('../utils/clans');
 const { isAdmin, userOwnsCharacter } = require('../services/guards');
-const { parseSheet } = require('../utils/sheet');
+const { parseSheet, retainerDots } = require('../utils/sheet');
 const { mergePlayerSheetEdit } = require('../utils/playerSheetEdit');
 const { retireCharacter, canStartNew } = require('../services/characterRetirement');
 const { deleteCdnAsset } = require('../utils/cdnMedia');
@@ -413,6 +413,16 @@ module.exports = async function (fastify, opts) {
   // can't drift apart (the client used to pay through a separate spend call
   // it could simply skip).
   const RETAINER_XP_PER_TIER = 3;
+  // Retainers dots on the sheet were already paid for (character creation or the
+  // XP shop), so a build uses them up first and only the tiers past them cost XP.
+  // Mirrored in front RetainersView.jsx (tierCost). Call with the owner locked.
+  async function retainerCost(conn, charId, addedTiers) {
+    const [[owner]] = await conn.query('SELECT sheet FROM characters WHERE id=?', [charId]);
+    const dots = retainerDots(owner && owner.sheet);
+    const [[{ used }]] = await conn.query('SELECT COALESCE(SUM(tier),0) AS used FROM retainers WHERE character_id=?', [charId]);
+    const free = Math.max(0, dots - Number(used));
+    return Math.max(0, addedTiers - free) * RETAINER_XP_PER_TIER;
+  }
   // `cost` may be a function of the open connection, so it is worked out
   // after the lock is taken (an upgrade must price against the tier as it is
   // now, not as a racing request saw it).
@@ -477,7 +487,7 @@ module.exports = async function (fastify, opts) {
         return reply.status(400).send({ error: validationError });
       }
 
-      const id = await withRetainerCharge(charId, admin ? 0 : tier * RETAINER_XP_PER_TIER, `Recruit Tier ${tier} Retainer: ${name}`, async (conn) => {
+      const id = await withRetainerCharge(charId, admin ? 0 : (conn) => retainerCost(conn, charId, tier), `Recruit Tier ${tier} Retainer: ${name}`, async (conn) => {
         // One retainer per name: a double-clicked "Confirm & Pay" recruits once.
         const [[dupe]] = await conn.query('SELECT id FROM retainers WHERE character_id=? AND name=?', [charId, name]);
         if (dupe) throw Object.assign(new Error(`You already have a retainer named ${name}.`), { status: 409 });
@@ -547,7 +557,7 @@ module.exports = async function (fastify, opts) {
       const priceNow = async (conn) => {
         const [[current]] = await conn.query('SELECT tier FROM retainers WHERE id=? FOR UPDATE', [req.params.retainerId]);
         if (tier < Number(current.tier)) throw Object.assign(new Error('Cannot downgrade tier via upgrade route.'), { status: 400 });
-        return (tier - Number(current.tier)) * RETAINER_XP_PER_TIER;
+        return retainerCost(conn, oldRetainer.character_id, tier - Number(current.tier));
       };
       await withRetainerCharge(oldRetainer.character_id, priceNow, `Upgrade Retainer ${oldRetainer.name} to Tier ${tier}`, (conn) => conn.query(
         'UPDATE retainers SET name=?, tier=?, sheet=? WHERE id=?',

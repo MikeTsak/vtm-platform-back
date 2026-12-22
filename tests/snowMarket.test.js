@@ -73,6 +73,18 @@ describe('snow market rules', () => {
     expect(m.stocks.VENT.p).toBeCloseTo(M.START, 6); // the price is back where it started
   });
 
+  it('ΕΣΠΑ keeps its last 5 moves in a busy feed, and marks the companies it holds', () => {
+    const m = fresh();
+    for (let i = 0; i < 7; i++) M.buy(m, -3, 'ΕΣΠΑ', 'VENT', 1000 + i, 1e15, T0 + i);
+    for (let i = 0; i < 60; i++) M.buy(m, 1, 'Ann', 'GANG', 1000, 1e9, T0 + 100 + i);
+    const v = M.view(m, 2, T0 + 1000);
+    expect(v.feed.length).toBe(45);
+    expect(v.feed.filter((f) => f.name === 'ΕΣΠΑ').map((f) => f.snow)).toEqual([1006, 1005, 1004, 1003, 1002]);
+    expect(v.stocks.filter((s) => s.espa).map((s) => s.t)).toEqual(['VENT']);
+    M.sell(m, -3, 'ΕΣΠΑ', 'VENT', 'all', T0 + 2000);
+    expect(M.view(m, 2, T0 + 3000).stocks.some((s) => s.espa)).toBe(false);
+  });
+
   it('refuses what you do not have and tiny trades', () => {
     const m = fresh();
     expect(M.buy(m, 1, 'Ann', 'VENT', 5000, 4000, T0).error).toBeTruthy();

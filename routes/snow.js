@@ -19,7 +19,7 @@ const { getSetting, setSetting } = require('../utils/settings');
 const { bannerEmitter } = require('../services/banner');
 const game = require('../services/snowGame');
 const { isAdmin } = require('../services/guards');
-const { buildSnowStats } = require('../services/snowStats');
+const { buildSnowStats, grassPlayers } = require('../services/snowStats');
 const { buildFeed, big } = require('../services/snowFeed');
 const casino = require('../services/snowCasino');
 const poker = require('../services/snowPoker');
@@ -102,7 +102,11 @@ module.exports = async function (fastify, opts) {
       [season, ch ? ch.id : -a.id, cut]
     );
   }
-  const pre = { preHandler: [authRequired, gate] };
+  // The grass day (game.grassDay): the game is shut for everyone, only /api/snow/grass answers.
+  const closed = async (req, reply) => {
+    if (game.grassNow()) return reply.code(403).send({ error: "The snow game is closed. It's Christmas, go touch some grass." });
+  };
+  const pre = { preHandler: [authRequired, closed, gate] };
   const adminOnly = { preHandler: [authRequired, requireAdmin] };
   const LOCKED = { fail: { code: 403, error: 'Catch a golden snowflake first.' } };
   const goldenCooldown = (s, now) => (game.liveActive(s.live, 'golden_rain', now) ? game.RAIN_COOLDOWN_SECS : game.GOLDEN_COOLDOWN_SECS);
@@ -458,6 +462,73 @@ module.exports = async function (fastify, opts) {
     if (inbox.length) await pool.query('UPDATE snow_gifts SET seen = 1 WHERE id IN (?)', [inbox.map((r) => r.id)]);
     const gifts = inbox.map((r) => ({ from: r.from_name, landed: Number(r.landed), ...(r.will ? { will: true } : {}), ...(r.note ? { note: r.note } : {}) }));
     return send(reply, req.snow, res, { away, gifts, carolers: res.out?.carolers || [], carol_wait: res.out?.carol_wait || 0, carol_treats: res.out?.carol_treats || [], carol_goal: res.out?.carol_goal || null });
+  });
+
+  // The grass day: how much grass this player has touched. Never through withRow: the game is
+  // closed, so nothing is produced or settled. The sweeps /me runs still run here, or the market's
+  // Christmas payout would wait for the 26th.
+  const grassPre = { preHandler: [authRequired, async (req, reply) => {
+    if (!game.grassNow()) return reply.code(404).send({ error: 'Not found.' });
+  }, gate] };
+  // grass = every blade ever touched (the board), balance = what is left after the shopping.
+  // Small on purpose: the idempotency cache keeps every POST reply. The names and prices of things
+  // that never change come with the GET.
+  const grassOut = (s) => ({
+    grass: game.stat(s, 'grass'), balance: game.stat(s, 'grass') - game.stat(s, 'grass_spent'),
+    tool: game.stat(s, 'grass_tool'), touch: game.grassTouch(s), rate: game.grassRate(s),
+    crew: game.GRASS_HELPERS.map((h) => ({ owned: game.grassOwned(s, h.id), price: game.grassPrice(s, h) })),
+  });
+  fastify.get('/api/snow/grass', grassPre, async (req) => {
+    await pokerSweep(req.snow.season).catch((e) => req.log.warn({ err: e }, 'poker sweep failed'));
+    await marketSweep(req.snow.season).catch((e) => req.log.warn({ err: e }, 'market sweep failed'));
+    const [[r]] = await pool.query('SELECT stats FROM snow_game WHERE season = ? AND character_id = ?', [req.snow.season, req.snow.charId]);
+    const s = { stats: game.parseStats(r?.stats) };
+    game.growGrass(s, Date.now()); // shown, saved by the next POST
+    return { ...grassOut(s), tools: game.GRASS_TOOLS, helpers: game.GRASS_HELPERS };
+  });
+  // { count, buy? }: touches since the last report, then one purchase if they can pay for it:
+  // buy = true for the next tool, or a helper's id.
+  fastify.post('/api/snow/grass', grassPre, async (req) => pokerTx(async (conn) => {
+    const { season, charId } = req.snow;
+    const [[r]] = await conn.query('SELECT stats FROM snow_game WHERE season = ? AND character_id = ? FOR UPDATE', [season, charId]);
+    const s = { stats: game.parseStats(r.stats) };
+    const now = Date.now();
+    game.growGrass(s, now);
+    const last = s.stats.grass_click_ms;
+    const n = game.allowedClicks(req.body?.count, last, now);
+    if (n) {
+      game.bump(s, 'grass', n * game.grassTouch(s));
+      game.bump(s, 'grass_clicks', n);
+      game.bump(s, 'grass_play_s', last == null ? 1 : Math.min(game.CLICK_WINDOW_SECS, (now - last) / 1000));
+      s.stats.grass_click_ms = now;
+      // grass on the 25th also earns the Christmas Day badge, given when the snow is back
+      if (game.athens(now).md === '12-25') s.stats.grass_xmas = 1;
+    }
+    const buy = req.body?.buy;
+    const tool = buy === true ? game.GRASS_TOOLS[game.stat(s, 'grass_tool') + 1] : null;
+    const helper = game.GRASS_HELPERS.find((h) => h.id === buy);
+    const price = tool ? tool.price : helper ? game.grassPrice(s, helper) : Infinity;
+    if (game.stat(s, 'grass') - game.stat(s, 'grass_spent') >= price) {
+      game.bump(s, 'grass_spent', price);
+      if (tool) game.bump(s, 'grass_tool');
+      else s.stats.grass_h = { ...s.stats.grass_h, [helper.id]: game.grassOwned(s, helper.id) + 1 };
+      await conn.query('INSERT INTO snow_events (season, character_id, kind, ref, amount, at_utc) VALUES (?, ?, ?, ?, ?, ?)',
+        [season, charId, tool ? 'grass_tool' : 'grass_helper', (tool || helper).id, price, utc(now)]);
+    }
+    await conn.query('UPDATE snow_game SET stats = ? WHERE season = ? AND character_id = ?', [JSON.stringify(s.stats), season, charId]);
+    return grassOut(s);
+  }));
+  // Everyone who touched grass, helpers' work up to now included. Same rule as the snow board:
+  // one query per 3 s for everybody, hidden and admin characters left out.
+  let grassBoard = null;
+  fastify.get('/api/snow/grass/board', grassPre, async (req) => {
+    const { season, charId } = req.snow;
+    if (grassBoard?.season !== season || Date.now() - grassBoard.at >= cacheMs(3000)) {
+      const p = grassPlayers(pool, season, Date.now());
+      grassBoard = { season, at: Date.now(), p };
+      p.catch(() => { grassBoard = null; });
+    }
+    return { board: (await grassBoard.p).map((x, i) => ({ rank: i + 1, name: x.name, grass: Math.floor(x.grass), tool: x.tool, me: x.id === charId })) };
   });
 
   // A batch of clicks on the snowball. Clicks feed the Hunger; too many wake the Beast.

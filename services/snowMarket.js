@@ -88,6 +88,8 @@ const FOUND_SHARE = 0.01; // the founding stake is at least 1% of your balance
 const MIN_TRADE = 100;
 const NEWS_KEEP = 30;
 const FEED_KEEP = 40;
+const ESPA = 'ΕΣΠΑ'; // the name routes/snow.js gives the admin's seat
+const ESPA_KEEP = 5; // its last moves stay in the feed however busy the floor is: they have their own box
 
 // The clans' Christmas gift companies. `t` is the ticker; tickers of player companies never collide (CLAN_T).
 const CLAN_CO = {
@@ -691,7 +693,10 @@ function delist(m, t, now) {
 // Anything still in the market: holdings, follow accounts, bonds, pending payouts, unclaimed dividends.
 const held = (m) => Object.values(m?.pos || {}).some((p) => Object.keys(p.h).length || p.follow || p.owed >= 1 || p.bonds?.length || p.pend?.length);
 
-function note(m, now, x) { m.feed = [{ ms: now, ...x }, ...m.feed].slice(0, FEED_KEEP); }
+function note(m, now, x) {
+  let espa = 0;
+  m.feed = [{ ms: now, ...x }, ...m.feed].filter((f, i) => (f.name === ESPA && ++espa <= ESPA_KEEP) || i < FEED_KEEP);
+}
 
 // The market as player `me` sees it. Portfolios are public (that is how you pick whom to follow);
 // owed dividends and the follow account's cash are only yours.
@@ -701,6 +706,7 @@ const refOf = (st, now) => {
 };
 function view(m, me, now, { balance = 0, open = true, close_ms = null } = {}) {
   const ref = (st) => refOf(st, now);
+  const espa = Object.values(m.pos).find((p) => p.name === ESPA);
   const stocks = Object.values(m.stocks).filter((s) => !s.delisted).map((st) => {
     const holders = Object.values(m.pos).filter((p) => p.h[st.t] || p.follow?.h[st.t]).length;
     return {
@@ -709,6 +715,7 @@ function view(m, me, now, { balance = 0, open = true, close_ms = null } = {}) {
       p: st.p, open: st.open, hi: st.hi, lo: st.lo, chg: st.p / ref(st) - 1, all: st.p / st.open - 1,
       m: st.m, h: st.h, why: st.why, gifts: st.gifts, holders, vol: st.vol,
       risk: risk(st), bond_rate: bondRate(st), ins_rate: premiumOf(st, 1, now, close_ms) * (1 + SPREAD), busts: st.busts || 0,
+      espa: espa?.h[st.t] > 0, // the ΕΣΠΑ badge on the board
     };
   });
   const board = Object.entries(m.pos).map(([c, p]) => {

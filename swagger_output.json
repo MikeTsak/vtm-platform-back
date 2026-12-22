@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Erebus Portal API",
-    "version": "1.0.375",
+    "version": "1.0.378",
     "description": "API documentation for the Vampire: The Masquerade RPG portal."
   },
   "servers": [
@@ -2428,6 +2428,34 @@
         }
       }
     },
+    "/api/snow/grass": {
+      "get": {
+        "description": "",
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      },
+      "post": {
+        "description": "",
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/snow/grass/board": {
+      "get": {
+        "description": "",
+        "responses": {
+          "default": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/snow/click": {
       "post": {
         "description": "",
@@ -2780,21 +2808,59 @@
                   "action": {
                     "example": "any"
                   },
+                  "practice": {
+                    "example": "any"
+                  },
+                  "part": {
+                    "example": "any"
+                  },
+                  "speed": {
+                    "example": "any"
+                  },
                   "host": {
                     "example": "any"
                   },
                   "song": {
                     "example": "any"
                   },
-                  "speed": {
+                  "group": {
+                    "example": "any"
+                  },
+                  "mode": {
                     "example": "any"
                   },
                   "run": {
+                    "example": "any"
+                  },
+                  "line": {
+                    "example": "any"
+                  },
+                  "answer": {
                     "example": "any"
                   }
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/snow/carols/group/{id}": {
+      "get": {
+        "description": "",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "description": ""
           }
         }
       }
@@ -10029,8 +10095,25 @@
           "404": {
             "description": "Not Found"
           },
+          "409": {
+            "description": "Conflict"
+          },
           "500": {
             "description": "Internal Server Error"
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "bring_retainers": {
+                    "example": "any"
+                  }
+                }
+              }
+            }
           }
         }
       }

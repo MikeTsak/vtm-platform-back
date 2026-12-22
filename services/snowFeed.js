@@ -6,15 +6,8 @@
 // made-up gossip about players. Character names only; hidden characters and
 // admin practice saves (no characters row) never appear.
 const game = require('./snowGame');
+const { big } = require('../utils/bigNumber');
 
-const BIG = [[1e33, 'decillion'], [1e30, 'nonillion'], [1e27, 'octillion'], [1e24, 'septillion'], [1e21, 'sextillion'],
-  [1e18, 'quintillion'], [1e15, 'quadrillion'], [1e12, 'trillion'], [1e9, 'billion'], [1e6, 'million']];
-function big(n) {
-  n = Number(n) || 0;
-  if (n >= 1e36) return n.toExponential(2);
-  for (const [v, name] of BIG) if (n >= v) return `${(Math.floor((n / v) * 100) / 100).toLocaleString('en-US')} ${name}`;
-  return Math.floor(n).toLocaleString('en-US');
-}
 const ord = (n) => `${n}${['th', 'st', 'nd', 'rd'][(n % 100 > 10 && n % 100 < 14) || n % 10 > 3 ? 0 : n % 10]}`;
 // First names only, except the Prince: Αντρέας Μαρνέζος / Andreas Marnezos is
 // always "Marnezos" (user's rule), whichever alphabet or accents the sheet uses.

@@ -18,7 +18,7 @@
 const rules = require('../utils/coterieRules');
 const { attachFeeding } = require('../services/ghoulFeeding');
 const { isAdmin, userOwnsCharacter } = require('../services/guards');
-const { parseSheet } = require('../utils/sheet');
+const { parseSheet, retainerDots } = require('../utils/sheet');
 const { validateRetainerSheet } = require('../utils/retainerValidation');
 const { giftError, checkGhoulGift, splitBlood, withBlood } = require('../utils/ghoulBlood');
 const lifecycle = require('../services/coterieLifecycle');
@@ -1220,7 +1220,11 @@ module.exports = async function (fastify, opts) {
    * dots go into the pool); a contribution that would pass the Background's
    * maximum is refused rather than silently losing the excess.
    *
-   * body: { character_entry_id: string }
+   * Retainers dots that hold up the caller's own retainers can't be given away
+   * and used again: those retainers move into the coterie with them, once the
+   * caller agrees (bring_retainers), or the contribution is refused.
+   *
+   * body: { character_entry_id: string, bring_retainers?: boolean }
    */
   fastify.post('/api/coteries/:id/contribute', { preHandler: [authRequired] }, async (req, reply) => {
     const id = Number(req.params.id);
@@ -1262,6 +1266,35 @@ module.exports = async function (fastify, opts) {
       const [entry] = arr.splice(idx, 1);
       const givenDots = Number(entry.dots) || 0;
 
+      const moving = [];
+      if (key === 'retainers') {
+        const [own] = await conn.query(
+          'SELECT id, name, tier, sheet FROM retainers WHERE character_id=? ORDER BY tier DESC, id FOR UPDATE', [ch.id]
+        );
+        const used = own.reduce((sum, r) => sum + Number(r.tier), 0);
+        // Tiers the given dots were covering (sheet no longer holds them here).
+        let inUse = Math.min(givenDots, Math.max(0, used - retainerDots(sheet)));
+        if (inUse > 0) {
+          const total = inUse;
+          for (const r of own) {
+            // An unfinished migrated sheet can't move (same rule as the Retainers page).
+            if (r.name !== 'Migrated Retainer' && Number(r.tier) <= inUse) { moving.push(r); inUse -= Number(r.tier); }
+          }
+          const canBring = inUse === 0;
+          if (!canBring || req.body.bring_retainers !== true) {
+            await conn.rollback();
+            const names = (canBring ? moving : own).map((r) => `${r.name} (Tier ${r.tier})`).join(', ');
+            return reply.status(409).send({
+              code: 'RETAINER_DOTS_IN_USE',
+              can_bring: canBring,
+              error: canBring
+                ? `${total} of these dots hold up your own retainers. To contribute them, ${names} must join the coterie too.`
+                : `${total} of these dots hold up your own retainers: ${names}. Ask a Storyteller to sort them out before contributing.`,
+            });
+          }
+        }
+      }
+
       const [[row]] = await conn.query('SELECT * FROM coteries WHERE id=? FOR UPDATE', [id]);
       if (!row) { await conn.rollback(); return reply.status(404).send({ error: 'Not found' }); }
 
@@ -1302,6 +1335,7 @@ module.exports = async function (fastify, opts) {
         JSON.stringify(check.backgrounds), toDots - fromDots, id,
       ]);
       await conn.query('UPDATE characters SET sheet=? WHERE id=?', [JSON.stringify(sheet), ch.id]);
+      for (const r of moving) await moveRetainerIn(conn, id, r, ch.id);
       await conn.query(
         `INSERT INTO coterie_xp_log
           (coterie_id, user_id, kind, bank_delta, personal_delta, character_id,
@@ -1319,12 +1353,12 @@ module.exports = async function (fastify, opts) {
       const [[updated]] = await conn.query('SELECT * FROM coteries WHERE id=?', [id]);
       log.adm('Coterie background contributed', {
         coterie_id: id, by_user_id: req.user.id, character_id: ch.id,
-        key, given: givenDots, from: fromDots, to: toDots,
+        key, given: givenDots, from: fromDots, to: toDots, retainers_moved: moving.map((r) => r.id),
       });
       reply.send({
         coterie: presentCoterie(updated, members),
         members,
-        contributed: { key, name: def.name, dots: toDots, given: givenDots },
+        contributed: { key, name: def.name, dots: toDots, given: givenDots, retainers: moving.map((r) => r.name) },
         warnings: check.warnings,
       });
     } catch (e) {
@@ -1674,9 +1708,17 @@ module.exports = async function (fastify, opts) {
     }
   });
 
+  // Personal retainer row -> coterie row. A ghoul keeps its original domitor.
+  async function moveRetainerIn(conn, coterieId, ret, ownerCharId) {
+    const isGhoul = parseSheet(ret.sheet)?.isGhoul === true;
+    await conn.query(
+      'UPDATE retainers SET coterie_id=?, character_id=NULL, domitor_character_id=?, is_favorite=0 WHERE id=?',
+      [coterieId, isGhoul ? ownerCharId : null, ret.id]
+    );
+  }
+
   // Moves one of the caller's personal retainers (sheet, avatar and all) into
   // the coterie — the follow-up to contributing a Retainers Background.
-  // A ghoul keeps its original domitor.
   fastify.post('/api/coteries/:id/retainers/transfer', { preHandler: [authRequired] }, async (req, reply) => {
     const id = Number(req.params.id);
     const rid = Number(req.body && req.body.retainer_id);
@@ -1702,11 +1744,7 @@ module.exports = async function (fastify, opts) {
           error: `The coterie has ${Math.max(0, budget.free)} unassigned Retainers dot(s); ${ret.name} is Tier ${ret.tier}.`,
         });
       }
-      const isGhoul = parseSheet(ret.sheet)?.isGhoul === true;
-      await conn.query(
-        'UPDATE retainers SET coterie_id=?, character_id=NULL, domitor_character_id=?, is_favorite=0 WHERE id=?',
-        [id, isGhoul ? ret.character_id : null, rid]
-      );
+      await moveRetainerIn(conn, id, ret, ret.character_id);
       await conn.commit();
       log.adm('Retainer transferred to coterie', { coterie_id: id, retainer_id: rid, from_character_id: ret.character_id, by_user_id: req.user.id });
       reply.send({ ok: true });

@@ -4,7 +4,7 @@
 const { getSetting, setSetting } = require('../utils/settings');
 const { sanitizeRichText } = require('../utils/sanitize');
 const { bannerEmitter } = require('../services/banner');
-const { seasonOpen, parseLive, LIVE } = require('../services/snowGame');
+const { seasonOpen, grassNow, parseLive, LIVE } = require('../services/snowGame');
 
 async function bannerPayload() {
   const [enabled, message, countdown, threat, snow, live] = await Promise.all([
@@ -23,6 +23,7 @@ async function bannerPayload() {
     banner_countdown: countdown,
     masquerade_threat_level: parseInt(threat, 10),
     snow_enabled: on, // the snow season ends on 8 January whatever the switch says
+    snow_grass: on && grassNow(), // 25 December: grass instead of snow (GlobalBanner asks again after midnight)
     // the live event from Admin > Snow, while it runs (routes/snow.js)
     snow_live: on && ev && Date.now() < ev.until_ms ? { id: ev.id, kind: ev.kind, name: LIVE[ev.kind].name, until_ms: ev.until_ms } : null,
   };

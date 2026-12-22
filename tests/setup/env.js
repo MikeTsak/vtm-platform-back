@@ -28,3 +28,5 @@ require('../../services/media').imageClient.uploadImage = async () => {
 // The snow game is only open December to 8 January (services/snowGame.js
 // seasonOpen): keep it open for the snow tests all year round.
 process.env.SNOW_SEASON_ALWAYS_OPEN = 'true';
+// ...and never closed for the grass days (25-26 December); tests/snowGrass.test.js turns them on.
+process.env.SNOW_GRASS = 'false';

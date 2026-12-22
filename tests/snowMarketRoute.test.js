@@ -102,6 +102,7 @@ describe('the Christmas stock market', () => {
     expect((await as(admin)('POST', '/api/snow/market', { action: 'buy', t: 'TORE', snow: 1e6 })).statusCode).toBe(200);
     expect((await as(bob)('GET', '/api/snow/market')).json().market.board.map((b) => b.name)).toContain('ΕΣΠΑ');
     expect((await as(bob)('GET', '/api/snow/market')).json().market.feed.map((f) => f.name)).toContain('ΕΣΠΑ'); // Τελευταίες κινήσεις
+    expect((await as(bob)('GET', '/api/snow/market')).json().market.stocks.filter((x) => x.espa).map((x) => x.t)).toEqual(['TORE']); // its badge on the board
     expect((await as(bob)('GET', '/api/snow/feed')).json().lines.some((l) => l.includes('το ΕΣΠΑ αγόρασε TORE'))).toBe(true); // the news bar
     // unlimited: a 1e12 buy on a 5-snow purse goes through and the purse is untouched
     await pool.query('UPDATE snow_game SET balance = 5 WHERE character_id = ?', [-admin.user.id]);
