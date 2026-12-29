@@ -29,6 +29,9 @@ it('counts from the last tag, so a failed deploy does not use up a number', () =
   expect(r.nextVersion(dir, '1.0.11')).toBe('1.0.11');
   expect(r.nextVersion(dir, '1.0.11', 'minor')).toBe('1.1.0');
   expect(r.nextVersion(dir, '1.0.11', 'major')).toBe('2.0.0');
+  // A higher number set by hand wins.
+  expect(r.nextVersion(dir, '1.3.0')).toBe('1.3.0');
+  expect(r.nextVersion(dir, '1.0.9')).toBe('1.0.11');
   expect(() => r.nextVersion(dir, '1.0.11', 'minr')).toThrow(/minr/);
 });
 

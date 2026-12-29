@@ -1,6 +1,6 @@
 {
   "name": "back",
-  "version": "1.0.382",
+  "version": "1.3.0",
   "private": true,
   "scripts": {
     "dev": "node swagger-autogen.js && nodemon server.fastify.js",

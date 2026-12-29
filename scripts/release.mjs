@@ -23,14 +23,16 @@ export function lastTag(cwd) {
 }
 
 /**
- * Counted from the last tag, not from package.json: a deploy that failed left
- * no tag, so trying again gives the same number.
+ * Counted from the last tag: a deploy that failed left no tag, so trying again
+ * gives the same number. A higher number written in package.json wins, which is
+ * how to jump ahead (1.0.382 to 1.3.0).
  */
 export function nextVersion(cwd, current, type = 'patch') {
   const i = ['major', 'minor', 'patch'].indexOf(type);
   if (i === -1) throw new Error(`unknown --bump "${type}": use patch, minor or major`);
   const n = (lastTag(cwd) || current || '1.0.0').replace(/^v/, '').split('.').map(Number);
-  return n.map((x, k) => (k < i ? x : k === i ? x + 1 : 0)).join('.');
+  const next = n.map((x, k) => (k < i ? x : k === i ? x + 1 : 0)).join('.');
+  return next.localeCompare(current || next, 'en', { numeric: true }) < 0 ? current : next;
 }
 
 /** The commit that is checked out, as "abc1234". */
