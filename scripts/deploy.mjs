@@ -5,15 +5,20 @@
  * Direct FTP deployment to Plesk server:
  *   1. Connects to FTPS and cross-references local package.json dependencies against remote
  *      If new packages were installed locally, blocks deploy with instructions to install on server
- *   2. Bumps semantic version in package.json and generates version.json
+ *   2. Bumps semantic version in package.json and generates version.json (counted from the last Git tag)
  *   3. Generates the latest OpenAPI spec (swagger autogen) with new version
  *   4. Scans files respecting .gitignore and safety exclusions (.env, node_modules, etc.)
  *   5. Uploads changed/new files to the server via FTPS (basic-ftp)
  *   6. Restarts Phusion Passenger (touching tmp/restart.txt over FTP)
  *   7. Verifies the production API health endpoint responds with database connected and target version live
+ *   8. Commits the version files and tags the commit (v1.0.382), so every live version has its code in Git.
+ *      `git push` sends the tag too. A deploy that fails leaves no tag and the next try reuses its number.
+ *
+ * Stops at once if anything is uncommitted: what goes live must be in Git.
  *
  * Usage:
  *   npm run deploy            Upload changed files, bump patch version, restart server, verify health
+ *   npm run deploy:minor      Same, for a release with new features (1.0.381 to 1.1.0)
  *   npm run deploy:fast       Same, minus the pre-deploy DB backup and swagger regen (the
  *                             nightly backup still runs; use plain deploy for migrations)
  *   npm run deploy:dry        Dry run preview (upload nothing, no bump, no restart)
@@ -28,6 +33,7 @@
  *   --no-swagger           Skip running swagger autogen before deployment
  *   --no-bump              Skip auto-incrementing version in package.json
  *   --bump <type>          Bump type: patch (default), minor, or major
+ *   --allow-dirty          Deploy with uncommitted changes (emergencies; the version is not tagged)
  *   --skip-deps-check      Bypass remote package.json dependency cross-reference check
  *   --verbose, -v          Enable detailed FTP command and response logging
  */
@@ -42,6 +48,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import ignore from 'ignore';
+import { uncommitted, nextVersion, commitRelease, tagRelease } from './release.mjs';
 
 const execFileP = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -98,6 +105,7 @@ const BACKUP_ONLY = has('--backup-only');
 const NO_BACKUP = has('--no-backup', '--skip-backup');
 const FULL_BACKUP = has('--full-backup');
 const VERBOSE = has('--verbose', '-v');
+const ALLOW_DIRTY = has('--allow-dirty');
 
 const bumpIndex = argv.findIndex((x) => x === '--bump');
 const BUMP_TYPE =
@@ -152,24 +160,6 @@ const mb = (b) => `${(b / 1048576).toFixed(2)} MB`;
 const kb = (b) => `${(b / 1024).toFixed(1)} KB`;
 const nowIso = () => new Date().toISOString();
 
-function bumpVersion(current, type = 'patch') {
-  const clean = String(current || '1.0.0').trim().replace(/^v/i, '');
-  const parts = clean.split('.').map((p) => parseInt(p, 10));
-  while (parts.length < 3) parts.push(0);
-  let [major, minor, patch] = parts.map((n) => (isNaN(n) ? 0 : n));
-  if (type === 'major') {
-    major += 1;
-    minor = 0;
-    patch = 0;
-  } else if (type === 'minor') {
-    minor += 1;
-    patch = 0;
-  } else {
-    patch += 1;
-  }
-  return `${major}.${minor}.${patch}`;
-}
-
 /* ------------------------------------------------------------- preflight --- */
 for (const [k, v] of Object.entries({ host: HOST, user: USER, password: PASSWORD })) {
   if (!v) die(`"${k}" is empty in deploy.config.json or FTP_* environment variables.`);
@@ -192,6 +182,24 @@ try {
 
 const currentVersion = pkgData.version || '1.0.0';
 const localDependencies = pkgData.dependencies || {};
+
+/* ------------------------------------------- what goes live must be in Git --- */
+// Written by this script; committed after a successful deploy.
+const RELEASE_FILES = ['package.json', 'version.json', 'swagger_output.json'];
+const dirty = BACKUP_ONLY ? [] : uncommitted(ROOT, RELEASE_FILES);
+if (dirty.length) {
+  const list = [...dirty.slice(0, 15), ...(dirty.length > 15 ? [`and ${dirty.length - 15} more`] : [])];
+  if (DRY_RUN || ALLOW_DIRTY) printWarning(`${dirty.length} uncommitted files${ALLOW_DIRTY ? ': this version will not be tagged' : ''}`, list);
+  else die(`${dirty.length} uncommitted files. Commit them first, then deploy.`, [...list, '', 'Emergency only: npm run deploy -- --allow-dirty']);
+}
+let bumpedVersion = currentVersion;
+if (!NO_BUMP) {
+  try {
+    bumpedVersion = nextVersion(ROOT, currentVersion, BUMP_TYPE);
+  } catch (err) {
+    die(err.message);
+  }
+}
 
 /* ------------------------------------------------------------- ftp client -- */
 const client = new Client(30_000);
@@ -514,7 +522,7 @@ if (!NO_BACKUP && !DRY_RUN) {
 let targetVersion = currentVersion;
 
 if (!NO_BUMP && !DRY_RUN) {
-  targetVersion = bumpVersion(currentVersion, BUMP_TYPE);
+  targetVersion = bumpedVersion;
   pkgData.version = targetVersion;
   fs.writeFileSync(PKG_FILE, JSON.stringify(pkgData, null, 2) + '\n');
 
@@ -527,8 +535,7 @@ if (!NO_BUMP && !DRY_RUN) {
   fs.writeFileSync(path.join(ROOT, 'version.json'), JSON.stringify(versionRecord, null, 2) + '\n');
   console.log(`  version: ${c.dim(currentVersion)} updated to ${c.boldCyan(targetVersion)}`);
 } else if (DRY_RUN && !NO_BUMP) {
-  const previewVersion = bumpVersion(currentVersion, BUMP_TYPE);
-  console.log(`  dry run: version would update from ${c.dim(currentVersion)} to ${c.boldCyan(previewVersion)}`);
+  console.log(`  dry run: version would update from ${c.dim(currentVersion)} to ${c.boldCyan(bumpedVersion)}`);
 } else {
   console.log(`  version: ${c.boldCyan(currentVersion)} (auto bump skipped)`);
 }
@@ -800,6 +807,18 @@ if (DRY_RUN || NO_RESTART) {
 }
 
 await runRestartFlow(targetVersion);
+
+/* ------------------------------------------------------- record in Git --- */
+// The deploy is already live here, so a Git problem is a warning, not a failure.
+if (!dirty.length) {
+  try {
+    commitRelease(ROOT, targetVersion, RELEASE_FILES);
+    const { tag, isNew, changes } = tagRelease(ROOT, targetVersion);
+    if (isNew) console.log(`  tagged ${c.boldGreen(tag)}, ${changes.length} changes. Send it to GitHub with: ${c.boldCyan('git push')}\n`);
+  } catch (err) {
+    printWarning(`v${targetVersion} is live, but recording it in Git failed`, [String(err.stderr || err.message).trim()]);
+  }
+}
 
 /* ------------------------------------------------------------- helpers --- */
 async function health() {

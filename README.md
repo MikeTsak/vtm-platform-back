@@ -79,6 +79,7 @@ The API listens on `http://localhost:3001/api`. Interactive docs are at `http://
 | `npm run backup:list` | List local backups with size and date |
 | `npm run db:staging` | Mirror the newest production backup into the local database |
 | `npm run deploy` | Back up production, upload changed files, restart, verify health |
+| `npm run deploy:minor` | Same, for a release with new features (1.0.381 to 1.1.0) |
 | `npm run deploy:dry` | Preview a deploy without uploading or restarting |
 | `npm run deploy:force` | Re-upload every file regardless of cached hash |
 | `npm run deploy:restart` | Restart the live app only and verify health |
@@ -303,15 +304,18 @@ The nightly job runs `--no-media` at 03:30, prunes past `BACKUP_RETENTION_DAYS` 
 
 ## Deployment
 
-Production runs on Plesk under Phusion Passenger. `npm run deploy` does the whole job:
+Production runs on Plesk under Phusion Passenger. `npm run deploy` does the whole job (it stops if anything is uncommitted):
 
 1. Triggers a production database backup (`--no-backup` to skip).
 2. Blocks the deploy if `package.json` adds dependencies the server doesn't have yet (`--skip-deps-check` to bypass).
-3. Bumps the version in `package.json` and `version.json` (`--bump minor`, or `--no-bump`).
+3. Bumps the version in `package.json` and `version.json`, counting from the last Git tag (`--bump minor`, or `--no-bump`).
 4. Regenerates the Swagger spec.
 5. Uploads only changed files over FTPS, tracked by hash in `.deploy-manifest.json`.
 6. Touches `tmp/restart.txt` to reload Passenger.
 7. Polls `https://api.attlarp.gr/api/health` until the new version reports in with a live database connection.
+8. Commits the version files and tags the commit, for example `v1.0.382`. A failed deploy gets no tag and the next try reuses its number.
+
+Afterwards, `git push` (with `git config push.followTags true`, once per clone) sends the tag. `git log v1.0.381..v1.0.382 --oneline` lists what changed.
 
 Configuration lives in `deploy.config.json`, which is gitignored. Start from `deploy.config.example.json`. Migrations apply themselves on the restarted boot.
 

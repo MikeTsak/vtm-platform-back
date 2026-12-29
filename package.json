@@ -7,6 +7,7 @@
     "dv": "npm run dev",
     "start": "node swagger-autogen.js && node server.fastify.js",
     "deploy": "node scripts/deploy.mjs",
+    "deploy:minor": "node scripts/deploy.mjs --bump minor",
     "deploy:fast": "node scripts/deploy.mjs --no-backup --no-swagger",
     "deploy:dry": "node scripts/deploy.mjs --dry-run",
     "deploy:force": "node scripts/deploy.mjs --force",
