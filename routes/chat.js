@@ -813,7 +813,9 @@ module.exports = async function (fastify, opts) {
   fastify.get('/api/admin/chat/groups/:id/history', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
     try {
       const groupId = Number(req.params.id);
+      const w = await historyWindow(pool, 'chat_group_messages', 'm', req.query);
       const [messages] = await pool.query(`
+      SELECT * FROM (
       SELECT m.id, m.sender_id, COALESCE(CONVERT(ec.original USING utf8mb4), m.body) AS body, m.created_at,
             m.attachment_id, m.edited,
             u.display_name, c.name as char_name, c.clan
@@ -821,11 +823,12 @@ module.exports = async function (fastify, opts) {
       LEFT JOIN users u ON m.sender_id = u.id
       LEFT JOIN characters c ON c.user_id = u.id OR c.id = u.archived_character_id
       ${erasedBody('chat_group_messages', 'm')}
-      WHERE m.group_id = ?
-      ORDER BY m.created_at ASC
-    `, [groupId]);
+      WHERE m.group_id = ?${w.sql}
+      ${w.order}
+      ) sub ORDER BY created_at ASC, id ASC
+    `, [groupId, ...w.params]);
 
-      reply.send({ messages });
+      reply.send({ messages, has_more: w.hasMore(messages) });
     } catch (e) {
       reply.status(500).send({ error: 'Failed' });
     }
@@ -1997,7 +2000,108 @@ module.exports = async function (fastify, opts) {
     }
   });
 
-  // ADMIN: Get all chat messages
+  // --- Admin chat logs: a list of conversations, then one thread at a time in pages ---
+
+  // Every DM conversation with its latest message and unread count, newest first,
+  // and how many player messages each NPC has unread.
+  fastify.get('/api/admin/chat/overview', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
+    try {
+      const [[direct], [npcUnread]] = await Promise.all([
+        pool.query(
+          `SELECT t.user1_id, t.user2_id, t.last_at, t.unread, m.attachment_id,
+                  LEFT(COALESCE(CONVERT(ec.original USING utf8mb4), m.body), 200) AS snippet,
+                  u1.display_name AS user1_name, c1.name AS user1_char_name, c1.clan AS user1_clan,
+                  u2.display_name AS user2_name, c2.name AS user2_char_name, c2.clan AS user2_clan
+             FROM (SELECT LEAST(sender_id, recipient_id) AS user1_id, GREATEST(sender_id, recipient_id) AS user2_id,
+                          MAX(created_at) AS last_at, MAX(id) AS last_id, SUM(read_at IS NULL) AS unread
+                     FROM chat_messages GROUP BY user1_id, user2_id) t
+             JOIN chat_messages m ON m.id = t.last_id
+             JOIN users u1 ON u1.id = t.user1_id
+             JOIN users u2 ON u2.id = t.user2_id
+             -- An archive account (retired character, migration 0075) wears its character,
+             -- erased or not: admins keep the story.
+             LEFT JOIN characters c1 ON c1.user_id = u1.id OR c1.id = u1.archived_character_id
+             LEFT JOIN characters c2 ON c2.user_id = u2.id OR c2.id = u2.archived_character_id
+             ${erasedBody('chat_messages', 'm')}
+            ORDER BY t.last_at DESC`
+        ),
+        pool.query("SELECT npc_id, COUNT(*) AS unread FROM npc_messages WHERE from_side='user' AND read_at IS NULL GROUP BY npc_id"),
+      ]);
+      reply.send({ direct: direct.map(d => ({ ...d, unread: Number(d.unread) })), npc_unread: npcUnread });
+    } catch (e) {
+      log.err('Admin chat overview failed', { message: e.message });
+      reply.status(500).send({ error: 'Failed to fetch conversations' });
+    }
+  });
+
+  // One DM conversation, in pages (utils/chatConversation.js historyWindow). Reading it here marks nothing as read.
+  fastify.get('/api/admin/chat/history/:user1/:user2', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
+    try {
+      const a = Number(req.params.user1), b = Number(req.params.user2);
+      const w = await historyWindow(pool, 'chat_messages', 'm', req.query);
+      const [messages] = await pool.query(
+        `SELECT * FROM (
+           SELECT m.id, m.sender_id, COALESCE(CONVERT(ec.original USING utf8mb4), m.body) AS body, m.created_at,
+                  m.attachment_id, m.edited, m.read_at, m.delivered_at
+             FROM chat_messages m
+             ${erasedBody('chat_messages', 'm')}
+            WHERE ((m.sender_id=? AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=?))${w.sql}
+            ${w.order}
+         ) sub ORDER BY created_at ASC, id ASC`,
+        [a, b, b, a, ...w.params]
+      );
+      reply.send({ messages, has_more: w.hasMore(messages) });
+    } catch (e) {
+      log.err('Admin DM history failed', { message: e.message });
+      reply.status(500).send({ error: 'Failed to fetch messages' });
+    }
+  });
+
+  // The 40 newest messages containing the text, across DMs, NPC chats and groups.
+  // ponytail: LIKE reads every message; a FULLTEXT index if it ever gets slow.
+  fastify.get('/api/admin/chat/search', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
+    try {
+      const q = String(req.query.q || '').trim().slice(0, 200);
+      if (q.length < 2) return reply.send({ results: [] });
+      const like = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
+      const found = '(m.body LIKE ? OR CONVERT(ec.original USING utf8mb4) LIKE ?)';
+      const newest = 'ORDER BY m.created_at DESC, m.id DESC LIMIT 40';
+      const text = 'm.id, m.created_at, COALESCE(CONVERT(ec.original USING utf8mb4), m.body) AS body';
+      const [[direct], [npc], [group]] = await Promise.all([
+        pool.query(
+          `SELECT 'direct' AS mode, ${text}, m.sender_id, m.recipient_id,
+                  COALESCE(cs.name, s.display_name) AS from_name, COALESCE(cr.name, r.display_name) AS to_name
+             FROM chat_messages m
+             JOIN users s ON s.id = m.sender_id
+             JOIN users r ON r.id = m.recipient_id
+             LEFT JOIN characters cs ON cs.user_id = s.id OR cs.id = s.archived_character_id
+             LEFT JOIN characters cr ON cr.user_id = r.id OR cr.id = r.archived_character_id
+             ${erasedBody('chat_messages', 'm')}
+            WHERE ${found} ${newest}`, [like, like]),
+        pool.query(
+          `SELECT 'npc' AS mode, m.id, m.created_at, m.body, m.npc_id, m.user_id,
+                  n.name AS npc_name, COALESCE(c.name, u.display_name) AS user_name
+             FROM npc_messages m
+             LEFT JOIN npcs n ON n.id = m.npc_id
+             LEFT JOIN users u ON u.id = m.user_id
+             LEFT JOIN characters c ON c.user_id = u.id OR c.id = u.archived_character_id
+            WHERE m.body LIKE ? ${newest}`, [like]),
+        pool.query(
+          `SELECT 'group' AS mode, ${text}, m.group_id, g.name AS group_name
+             FROM chat_group_messages m
+             JOIN chat_groups g ON g.id = m.group_id
+             ${erasedBody('chat_group_messages', 'm')}
+            WHERE ${found} ${newest}`, [like, like]),
+      ]);
+      const results = [...direct, ...npc, ...group].sort((x, y) => new Date(y.created_at) - new Date(x.created_at)).slice(0, 40);
+      reply.send({ results });
+    } catch (e) {
+      log.err('Admin chat search failed', { message: e.message });
+      reply.status(500).send({ error: 'Failed to search messages' });
+    }
+  });
+
+  // ADMIN: Get all chat messages (the Prestation relationship web counts them)
   fastify.get('/api/admin/chat/all', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
     try {
       const [messages] = await pool.query(

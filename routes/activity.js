@@ -3,60 +3,54 @@ const { log } = require('../logger');
 const { authRequired, requireAdmin } = require('../authMiddleware.fastify');
 const { getAthensHour, getAthensDate } = require('../utils/athensTime');
 
+// /stats reads every session ever recorded: keep each answer for 5 minutes.
+// Holds the promise, so admins opening the panel together share one query.
+const STATS_TTL_MS = 5 * 60 * 1000;
+const statsCache = new Map(); // 'global' or a user id -> { at, data }
+
+function cachedStats(key, compute) {
+  const hit = statsCache.get(key);
+  if (hit && Date.now() - hit.at < STATS_TTL_MS) return hit.data;
+  if (statsCache.size > 200) statsCache.clear();
+  const entry = { at: Date.now(), data: compute() };
+  statsCache.set(key, entry);
+  entry.data.catch(() => { if (statsCache.get(key) === entry) statsCache.delete(key); }); // never keep a failure
+  return entry.data;
+}
+
+// Minutes, players and sessions per Athens calendar day, for everyone or one player.
+async function activityByDay(userId) {
+  const [rows] = await pool.query(
+    `SELECT user_id, session_start, duration_seconds FROM user_sessions
+     ${userId ? 'WHERE user_id = ?' : ''} ORDER BY session_start ASC`,
+    userId ? [userId] : []
+  );
+
+  const dayMap = new Map();
+  for (const r of rows) {
+    const date = getAthensDate(r.session_start);
+    if (!date) continue;
+    if (!dayMap.has(date)) dayMap.set(date, { totalSeconds: 0, activeUsers: new Set(), sessionCount: 0 });
+    const entry = dayMap.get(date);
+    entry.totalSeconds += (r.duration_seconds || 0);
+    entry.activeUsers.add(r.user_id);
+    entry.sessionCount += 1;
+  }
+
+  return [...dayMap].map(([date, entry]) => ({
+    date,
+    count: Math.floor(entry.totalSeconds / 60),
+    activeUsers: entry.activeUsers.size,
+    sessionCount: entry.sessionCount,
+  }));
+}
+
 async function activityRoutes(fastify, options) {
   fastify.get('/stats', { preHandler: [authRequired, requireAdmin] }, async (request, reply) => {
     try {
       const { userId } = request.query;
-      let query = `
-        SELECT 
-          id,
-          user_id,
-          session_start,
-          duration_seconds
-        FROM user_sessions
-      `;
-      const params = [];
-      
-      if (userId && userId !== 'global' && userId !== 'none') {
-        query += ` WHERE user_id = ?`;
-        params.push(userId);
-      }
-      
-      query += ` ORDER BY session_start ASC`;
-      
-      const [rows] = await pool.query(query, params);
-      
-      // Group sessions strictly by Athens Greece calendar date
-      const dayMap = new Map();
-      for (const r of rows) {
-        const dateStr = getAthensDate(r.session_start);
-        if (!dateStr) continue;
-        if (!dayMap.has(dateStr)) {
-          dayMap.set(dateStr, {
-            date: dateStr,
-            totalSeconds: 0,
-            activeUsers: new Set(),
-            sessionCount: 0,
-          });
-        }
-        const entry = dayMap.get(dateStr);
-        entry.totalSeconds += (r.duration_seconds || 0);
-        entry.activeUsers.add(r.user_id);
-        entry.sessionCount += 1;
-      }
-
-      const data = Array.from(dayMap.values()).map(entry => {
-        const minutes = Math.floor(entry.totalSeconds / 60);
-
-        return {
-          date: entry.date,
-          count: minutes,
-          activeUsers: entry.activeUsers.size,
-          sessionCount: entry.sessionCount,
-        };
-      });
-      
-      reply.send(data);
+      const forUser = userId && userId !== 'global' && userId !== 'none' ? String(userId) : null;
+      reply.send(await cachedStats(forUser || 'global', () => activityByDay(forUser)));
     } catch (error) {
       log.err('Error in GET /api/activity/stats:', { error: error.message });
       reply.status(500).send({ error: 'Internal Server Error' });

@@ -24,7 +24,7 @@ module.exports = async function (fastify, opts) {
   }
 
   async function resolvePremonitionRowUrls(rows) {
-    for (const r of rows) {
+    const resolve = async (r) => {
       if (r.cdn_url && (!r.has_blob || await isCdnUrlReachable(r.cdn_url, r.media_mime))) {
         r.content_url = r.cdn_url;
       } else {
@@ -34,7 +34,10 @@ module.exports = async function (fastify, opts) {
       delete r.cdn_url;
       delete r.media_mime;
       delete r.has_blob;
-    }
+    };
+    // Each check is a request to the image host (up to 2.5 s): one by one, the admin list took
+    // 11 s. Ten at a time, since the host limits connections per IP.
+    for (let i = 0; i < rows.length; i += 10) await Promise.all(rows.slice(i, i + 10).map(resolve));
   }
 
   /* -------------------- NEW PREMONITION ROUTES -------------------- */

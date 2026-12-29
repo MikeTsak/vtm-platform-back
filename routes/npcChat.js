@@ -306,15 +306,18 @@ module.exports = async function (fastify, opts) {
       const userId = Number(req.query.user_id);
       if (!npcId || !userId) return reply.status(400).send({ error: 'npc_id and user_id are required' });
 
+      const w = await historyWindow(pool, 'npc_messages', 'm', req.query);
       const [rows] = await pool.query(
-        `SELECT id, npc_id, user_id, from_side, body, created_at, attachment_id, status, edited, read_at
-        FROM npc_messages
-        WHERE npc_id=? AND user_id=?
-        ORDER BY created_at ASC`,
-        [npcId, userId]
+        `SELECT * FROM (
+        SELECT m.id, m.npc_id, m.user_id, m.from_side, m.body, m.created_at, m.attachment_id, m.status, m.edited, m.read_at
+        FROM npc_messages m
+        WHERE m.npc_id=? AND m.user_id=?${w.sql}
+        ${w.order}
+        ) sub ORDER BY created_at ASC, id ASC`,
+        [npcId, userId, ...w.params]
       );
 
-      reply.send({ messages: rows });
+      reply.send({ messages: rows, has_more: w.hasMore(rows) });
     } catch (e) {
       log.err('Admin: NPC history failed', { message: e.message });
       reply.status(500).send({ error: 'Failed to get history' });

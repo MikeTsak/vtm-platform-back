@@ -1198,6 +1198,7 @@ const nameOf = (id) => BY_ID.get(id)?.name || id;
 const who = (x) => (x[0] === '#' ? TAG_ONE[x.slice(1)] || x.slice(1) : nameOf(x));
 const pct = (v) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`;
 const typeNames = (c) => TYPE_IDS.filter((t) => t !== 'dorm' && allowed(c, t)).map((t) => TYPES[t].name);
+// [trait, icon, text]. For a new icon run `npm run icons -- name` in front/, or players see its name.
 const SAY = [
   ['bound', 'lock', (c) => c.bound],
   ['only', 'home', (c) => `Δουλεύει μόνο: ${typeNames(c).join(', ')}.`],
