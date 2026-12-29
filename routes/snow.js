@@ -2645,7 +2645,7 @@ module.exports = async function (fastify, opts) {
     const uniq = (list) => [...new Set(list.map(first).filter((n) => n && !junk.test(n)))].slice(0, 60);
     const [rets] = await pool.query(
       `SELECT r.name, JSON_EXTRACT(r.sheet, '$.isGhoul') = true AS ghoul FROM retainers r
-        WHERE r.name <> 'Migrated Retainer' AND EXISTS (
+        WHERE EXISTS (
           SELECT 1 FROM characters c WHERE ${game.activeSql()} AND (c.id IN (r.character_id, r.domitor_character_id)
             OR c.id IN (SELECT m.character_id FROM coterie_members m WHERE m.coterie_id = r.coterie_id)))`
     );

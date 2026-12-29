@@ -5,7 +5,8 @@ const { withSetOnceDates, notifyNewDates, newDatesMessage, validateSheetDates, R
 const { keepTrackers, ghoulTrackers } = require('../services/ghoulTrackers');
 const { DEFAULT_DISABLED_CLANS } = require('../utils/clans');
 const { isAdmin, userOwnsCharacter } = require('../services/guards');
-const { parseSheet, retainerDots } = require('../utils/sheet');
+const { parseSheet } = require('../utils/sheet');
+const { coverRetainerTiers } = require('../services/retainerDots');
 const { mergePlayerSheetEdit } = require('../utils/playerSheetEdit');
 const { retireCharacter, canStartNew } = require('../services/characterRetirement');
 const { deleteCdnAsset } = require('../utils/cdnMedia');
@@ -408,45 +409,24 @@ module.exports = async function (fastify, opts) {
     }
   });
   
-  // Retainers are bought with the owner's XP at the Retainers background
-  // rate, charged here in the same transaction as the retainer row so the two
-  // can't drift apart (the client used to pay through a separate spend call
-  // it could simply skip).
-  const RETAINER_XP_PER_TIER = 3;
-  // Retainers dots on the sheet were already paid for (character creation or the
-  // XP shop), so a build uses them up first and only the tiers past them cost XP.
-  // Mirrored in front RetainersView.jsx (tierCost). Call with the owner locked.
-  async function retainerCost(conn, charId, addedTiers) {
-    const [[owner]] = await conn.query('SELECT sheet FROM characters WHERE id=?', [charId]);
-    const dots = retainerDots(owner && owner.sheet);
-    const [[{ used }]] = await conn.query('SELECT COALESCE(SUM(tier),0) AS used FROM retainers WHERE character_id=?', [charId]);
-    const free = Math.max(0, dots - Number(used));
-    return Math.max(0, addedTiers - free) * RETAINER_XP_PER_TIER;
-  }
-  // `cost` may be a function of the open connection, so it is worked out
-  // after the lock is taken (an upgrade must price against the tier as it is
-  // now, not as a racing request saw it).
-  async function withRetainerCharge(charId, costOrFn, label, write) {
+  // Every write that adds retainer tiers runs here: the dots they need (and the
+  // XP, when `charge`) change in the same transaction as the retainer row, so
+  // the two can't drift apart (services/retainerDots.js). `added` may be a
+  // function of the open connection, so an upgrade is priced against the tier
+  // as it is now, not as a racing request saw it.
+  // Returns [write's result, the owner as { xp, sheet }].
+  async function withRetainerDots(charId, added, opts, write) {
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
       // Locking the owner first serializes every retainer change for this
       // character, so a burst of identical clicks runs one at a time.
-      const [[ch]] = await conn.query('SELECT xp FROM characters WHERE id=? FOR UPDATE', [charId]);
-      const cost = typeof costOrFn === 'function' ? await costOrFn(conn) : costOrFn;
-      if (cost > 0) {
-        if (!ch || Number(ch.xp) < cost) {
-          throw Object.assign(new Error(`Not enough XP (need ${cost}, have ${Number(ch?.xp) || 0})`), { status: 400 });
-        }
-        await conn.query('UPDATE characters SET xp = xp - ? WHERE id=?', [cost, charId]);
-        await conn.query(
-          'INSERT INTO xp_log (character_id, action, target, cost, payload) VALUES (?,?,?,?,?)',
-          [charId, 'advantage', label.slice(0, 120), cost, JSON.stringify({ retainer: true })]
-        );
-      }
+      await conn.query('SELECT id FROM characters WHERE id=? FOR UPDATE', [charId]);
+      const tiers = typeof added === 'function' ? await added(conn) : added;
+      const owner = await coverRetainerTiers(conn, charId, tiers, opts);
       const result = await write(conn);
       await conn.commit();
-      return result;
+      return [result, owner];
     } catch (e) {
       await conn.rollback().catch(() => {});
       throw e;
@@ -487,7 +467,7 @@ module.exports = async function (fastify, opts) {
         return reply.status(400).send({ error: validationError });
       }
 
-      const id = await withRetainerCharge(charId, admin ? 0 : (conn) => retainerCost(conn, charId, tier), `Recruit Tier ${tier} Retainer: ${name}`, async (conn) => {
+      const [id, owner] = await withRetainerDots(charId, tier, { charge: !admin, label: `Recruit Tier ${tier} Retainer: ${name}` }, async (conn) => {
         // One retainer per name: a double-clicked "Confirm & Pay" recruits once.
         const [[dupe]] = await conn.query('SELECT id FROM retainers WHERE character_id=? AND name=?', [charId, name]);
         if (dupe) throw Object.assign(new Error(`You already have a retainer named ${name}.`), { status: 409 });
@@ -498,7 +478,7 @@ module.exports = async function (fastify, opts) {
         return result.insertId;
       });
       if (!admin) notifyNewDates(opts, req.user.id, {}, sheet, RETAINER_DATES, { retainerName: name });
-      reply.send({ id, character_id: charId, name, tier, sheet, xp });
+      reply.send({ id, character_id: charId, name, tier, sheet, xp, owner });
     } catch (e) {
       if (e.status) return reply.status(e.status).send({ error: e.message });
       log.err('Failed to create retainer', { message: e.message, character_id: req.params.id });
@@ -554,12 +534,12 @@ module.exports = async function (fastify, opts) {
         return reply.status(400).send({ error: validationError });
       }
 
-      const priceNow = async (conn) => {
+      const addedNow = async (conn) => {
         const [[current]] = await conn.query('SELECT tier FROM retainers WHERE id=? FOR UPDATE', [req.params.retainerId]);
         if (tier < Number(current.tier)) throw Object.assign(new Error('Cannot downgrade tier via upgrade route.'), { status: 400 });
-        return retainerCost(conn, oldRetainer.character_id, tier - Number(current.tier));
+        return tier - Number(current.tier);
       };
-      await withRetainerCharge(oldRetainer.character_id, priceNow, `Upgrade Retainer ${oldRetainer.name} to Tier ${tier}`, (conn) => conn.query(
+      const [, owner] = await withRetainerDots(oldRetainer.character_id, addedNow, { charge: true, raise: true, label: `Upgrade Retainer ${oldRetainer.name} to Tier ${tier}` }, (conn) => conn.query(
         'UPDATE retainers SET name=?, tier=?, sheet=? WHERE id=?',
         [name || oldRetainer.name, tier, JSON.stringify(sheet), req.params.retainerId]
       ));
@@ -569,7 +549,7 @@ module.exports = async function (fastify, opts) {
       if (updatedRows.length > 0) {
          const ret = updatedRows[0];
          ret.sheet = parseSheet(ret.sheet);
-         reply.send(ret);
+         reply.send({ ...ret, owner });
       } else {
          reply.send({ success: true });
       }
@@ -585,8 +565,9 @@ module.exports = async function (fastify, opts) {
       const { name, tier, xp } = req.body;
       const retainerId = req.params.retainerId;
       // Health/Willpower change only through the tracker routes (services/ghoulTrackers.js).
-      const [[stored]] = await pool.query('SELECT sheet FROM retainers WHERE id=?', [retainerId]);
-      const sheet = keepTrackers(parseSheet(stored && stored.sheet), req.body.sheet);
+      const [[stored]] = await pool.query('SELECT sheet, character_id FROM retainers WHERE id=?', [retainerId]);
+      if (!stored) return reply.status(404).send({ error: 'Retainer not found' });
+      const sheet = keepTrackers(parseSheet(stored.sheet), req.body.sheet);
 
       // Strict V5 Validation
       const isGhoul = sheet?.isGhoul === true;
@@ -595,16 +576,24 @@ module.exports = async function (fastify, opts) {
         return reply.status(400).send({ error: validationError });
       }
 
-      await pool.query(
+      const save = (conn) => conn.query(
         'UPDATE retainers SET name=?, tier=?, sheet=?, xp=? WHERE id=?',
         [name, tier, JSON.stringify(sheet), xp, retainerId]
       );
+      const addedNow = async (conn) => {
+        const [[current]] = await conn.query('SELECT tier FROM retainers WHERE id=? FOR UPDATE', [retainerId]);
+        return Number(tier) - Number(current?.tier || 0);
+      };
+      // A coterie's retainer uses the coterie's dots, not a character's.
+      const owner = stored.character_id
+        ? (await withRetainerDots(stored.character_id, addedNow, { raise: true }, save))[1]
+        : (await save(pool), undefined);
       
       const [updatedRows] = await pool.query('SELECT * FROM retainers WHERE id=?', [retainerId]);
       if (updatedRows.length > 0) {
          const ret = updatedRows[0];
          ret.sheet = parseSheet(ret.sheet);
-         reply.send(ret);
+         reply.send({ ...ret, owner });
       } else {
          reply.send({ success: true });
       }

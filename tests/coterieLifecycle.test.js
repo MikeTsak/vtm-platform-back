@@ -5,6 +5,7 @@ const { setupTestDatabase, teardownTestDatabase, truncateAll } = require('./setu
 const { buildTestApp } = require('./setup/testApp');
 const { registerUser } = require('./setup/helpers');
 const { sweepCoteries } = require('../services/coterieLifecycle');
+const { retainerDots } = require('../utils/sheet');
 
 let pool, app, admin, ana, bas, cyr, dea, coterieId;
 
@@ -143,6 +144,9 @@ describe('the deadline passing', () => {
     expect(g).toMatchObject({ coterie_id: null, character_id: ana.charId, domitor_character_id: null });
     expect(asObj(g.sheet).disciplines).toEqual({ Potence: 1 });
     expect(asObj(g.sheet).bloodSources).toBeUndefined();
+    // Her Retainers dots come with her.
+    const [[owner]] = await pool.query('SELECT sheet FROM characters WHERE id = ?', [ana.charId]);
+    expect(retainerDots(owner.sheet)).toBe(2);
     expect((await pool.query('SELECT id FROM retainers WHERE id = ?', [mortalId]))[0]).toHaveLength(0);
   });
 

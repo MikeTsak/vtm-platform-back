@@ -19,6 +19,7 @@
 
 const { MIN_MEMBERS } = require('../utils/coterieRules');
 const { parseSheet } = require('../utils/sheet');
+const { coverRetainerTiers } = require('./retainerDots');
 const { splitBlood } = require('../utils/ghoulBlood');
 const { sendPushNotification } = require('./push');
 const { log } = require('../logger');
@@ -196,7 +197,7 @@ async function dissolve(conn, coterieId) {
   if (!co || co.status !== 'dormant') return null;
 
   const [retainers] = await conn.query(
-    `SELECT r.id, r.name, r.sheet, r.domitor_character_id, c.name AS domitor_name,
+    `SELECT r.id, r.name, r.tier, r.sheet, r.domitor_character_id, c.name AS domitor_name,
             (c.id IS NOT NULL AND c.user_id IS NOT NULL AND NOT ${OUT_OF_PLAY_SQL}) AS domitor_in_play
        FROM retainers r LEFT JOIN characters c ON c.id = r.domitor_character_id
       WHERE r.coterie_id = ?`,
@@ -206,7 +207,9 @@ async function dissolve(conn, coterieId) {
     const sheet = parseSheet(r.sheet);
     let note;
     if (sheet?.isGhoul === true && Number(r.domitor_in_play) === 1) {
-      // A personal ghoul is its owner's: character_id, no separate domitor.
+      // A personal ghoul is its owner's: character_id, no separate domitor, and
+      // the owner's sheet holds the Retainers dots for it.
+      await coverRetainerTiers(conn, r.domitor_character_id, Number(r.tier));
       await conn.query(
         'UPDATE retainers SET coterie_id = NULL, character_id = ?, domitor_character_id = NULL, sheet = ? WHERE id = ?',
         [r.domitor_character_id, JSON.stringify(splitBlood(sheet).own), r.id]

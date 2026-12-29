@@ -1224,11 +1224,15 @@ module.exports = async function (fastify, opts) {
    * and used again: those retainers move into the coterie with them, once the
    * caller agrees (bring_retainers), or the contribution is refused.
    *
-   * body: { character_entry_id: string, bring_retainers?: boolean }
+   * A background held several times (three Havens) is told apart by `instance`;
+   * without it the first one goes.
+   *
+   * body: { character_entry_id: string, instance?: number, bring_retainers?: boolean }
    */
   fastify.post('/api/coteries/:id/contribute', { preHandler: [authRequired] }, async (req, reply) => {
     const id = Number(req.params.id);
     const entryId = String((req.body || {}).character_entry_id || '');
+    const instance = (req.body || {}).instance;
 
     const { member } = await access(req, id);
     if (!member) return reply.status(403).send({ error: 'Only a member can contribute to this coterie' });
@@ -1256,7 +1260,8 @@ module.exports = async function (fastify, opts) {
       let arr = null;
       let idx = -1;
       for (const a of holders) {
-        idx = a.findIndex((e) => e && e.id === entryId && Number(e.dots) > 0);
+        idx = a.findIndex((e) => e && e.id === entryId && Number(e.dots) > 0
+          && (instance === undefined || (Number(e.instance) || 0) === Number(instance)));
         if (idx !== -1) { arr = a; break; }
       }
       if (!arr) {
@@ -1277,8 +1282,7 @@ module.exports = async function (fastify, opts) {
         if (inUse > 0) {
           const total = inUse;
           for (const r of own) {
-            // An unfinished migrated sheet can't move (same rule as the Retainers page).
-            if (r.name !== 'Migrated Retainer' && Number(r.tier) <= inUse) { moving.push(r); inUse -= Number(r.tier); }
+            if (Number(r.tier) <= inUse) { moving.push(r); inUse -= Number(r.tier); }
           }
           const canBring = inUse === 0;
           if (!canBring || req.body.bring_retainers !== true) {

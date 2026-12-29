@@ -68,6 +68,58 @@ describe('personal retainers and sheet dots', () => {
   });
 });
 
+describe('the sheet always holds the dots of its retainers', () => {
+  const dotsOf = async (p) => {
+    const { sheet } = (await pool.query('SELECT sheet FROM characters WHERE id=?', [p.id]))[0][0];
+    return (typeof sheet === 'string' ? JSON.parse(sheet) : sheet).advantages.merits.map((m) => m.dots);
+  };
+  const upgrade = (who, id, tier, url = `/api/retainers/${id}/upgrade`) => app.inject({
+    method: 'PUT', url, headers: { cookie: who.cookie }, payload: { name: 'Up', tier, sheet: tier === 1 ? T1 : T2, xp: 0 },
+  });
+
+  it('adds dots with the XP on recruit and upgrade, and returns the owner as they are now', async () => {
+    const p = await player('Ledger', 10, []);
+    const made = JSON.parse((await build(p, 'One', 1)).body);
+    expect(made.owner.xp).toBe(7);
+    expect(made.owner.sheet.advantages.merits).toEqual([{ id: 'backgrounds_retainers__retainers', name: 'Retainers', dots: 1 }]);
+    expect(await dotsOf(p)).toEqual([1]);
+    const up = JSON.parse((await upgrade(p, made.id, 2)).body);
+    expect(up.owner.xp).toBe(4);
+    expect(await dotsOf(p)).toEqual([2]);
+    // Same tier (a rename or a changed sheet) costs and adds nothing.
+    expect((await upgrade(p, made.id, 2)).statusCode).toBe(200);
+    expect(await xpOf(p)).toBe(4);
+    expect(await dotsOf(p)).toEqual([2]);
+  });
+
+  it('dots bought in the shop after an XP recruit are free to build with', async () => {
+    const p = await player('Late', 3, []);
+    expect((await build(p, 'Paid', 1)).statusCode).toBe(200);
+    const [[{ sheet }]] = await pool.query('SELECT sheet FROM characters WHERE id=?', [p.id]);
+    const s = typeof sheet === 'string' ? JSON.parse(sheet) : sheet;
+    s.advantages.merits.push({ id: 'backgrounds_retainers__retainers', name: 'Retainers', dots: 1, instance: 2 });
+    await pool.query('UPDATE characters SET sheet=? WHERE id=?', [JSON.stringify(s), p.id]);
+    expect((await build(p, 'Free', 1)).statusCode).toBe(200);
+    expect(await xpOf(p)).toBe(0);
+  });
+
+  it('a refused recruit changes nothing, and a Storyteller adds dots without XP', async () => {
+    const p = await player('Poor', 2, []);
+    expect((await build(p, 'No', 1)).statusCode).toBe(400);
+    expect(await dotsOf(p)).toEqual([]);
+    const st = await registerUser(app, { displayName: 'Dots ST' });
+    await pool.query("UPDATE users SET role='admin' WHERE id=?", [st.user.id]);
+    const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: st.email, password: st.password } });
+    st.cookie = login.cookies.map((k) => `${k.name}=${k.value}`).join('; ');
+    const made = await build({ ...p, cookie: st.cookie }, 'Gift', 1);
+    expect(made.statusCode).toBe(200);
+    const { id } = JSON.parse(made.body);
+    expect((await upgrade(st, id, 2, `/api/retainers/${id}`)).statusCode).toBe(200);
+    expect(await dotsOf(p)).toEqual([2]);
+    expect(await xpOf(p)).toBe(2);
+  });
+});
+
 describe('contributing Retainers dots that are in use', () => {
   const ENTRY = 'backgrounds_retainers__retainers';
   const call = (p, url, payload) => app.inject({ method: 'POST', url, headers: { cookie: p.cookie }, payload });
@@ -97,7 +149,7 @@ describe('contributing Retainers dots that are in use', () => {
     const yes = await call(p, `/api/coteries/${cid}/contribute`, { character_entry_id: ENTRY, bring_retainers: true });
     expect(yes.statusCode).toBe(200);
     expect(await dotsLeft(p)).toBe(0);
-    const [[r]] = await pool.query("SELECT character_id, coterie_id FROM retainers WHERE name='Butler'");
+    const [[r]] = await pool.query("SELECT character_id, coterie_id FROM retainers WHERE name='Butler' ORDER BY id DESC LIMIT 1");
     expect(r).toEqual({ character_id: null, coterie_id: cid });
     // No spare dots on either side.
     expect((await call(p, `/api/coteries/${cid}/retainers`, { name: 'Twin', tier: 1, sheet: T1 })).statusCode).toBe(400);
@@ -117,5 +169,14 @@ describe('contributing Retainers dots that are in use', () => {
     expect((await call(mix, `/api/coteries/${c2}/contribute`, { character_entry_id: ENTRY, bring_retainers: true })).statusCode).toBe(200);
     const [left] = await pool.query('SELECT name FROM retainers WHERE character_id=?', [mix.id]);
     expect(left.map((r) => r.name)).toEqual(['Mix Paid']);
+  });
+
+  it('gives the entry that was picked when a background is held several times', async () => {
+    const p = await player('Twins', 0, [
+      { id: ENTRY, name: 'Retainers', dots: 1, instance: 1 }, { id: ENTRY, name: 'Retainers', dots: 3, instance: 2 }]);
+    const cid = await coterieWith(p, 'Twin Coterie');
+    const res = await call(p, `/api/coteries/${cid}/contribute`, { character_entry_id: ENTRY, instance: 2 });
+    expect(JSON.parse(res.body).contributed.given).toBe(3);
+    expect(await dotsLeft(p)).toBe(1);
   });
 });

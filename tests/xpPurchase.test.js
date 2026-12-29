@@ -121,6 +121,14 @@ describe('XP purchases are applied by the server', () => {
       { id: 'looks__beautiful', name: 'Beautiful', dots: 2 },
       { id: 'linguistics__linguistics', name: 'Linguistics', dots: 1, notes: 'French' },
     ]);
+    // An open-ended merit ("• +") goes up from there; what the player wrote on it stays.
+    const up = await spend(p, {
+      type: 'advantage', target: 'linguistics__linguistics', dots: 1,
+      patchSheet: { advantages: { merits: [{ id: 'linguistics__linguistics', name: 'Linguistics', dots: 2, notes: 'French', desc: 'Ancient Greek' }] } },
+    });
+    expect(up.statusCode).toBe(200);
+    expect(JSON.parse(up.body).spent).toBe(3);
+    expect((await stored(p.id)).sheet.advantages.merits[1]).toEqual({ id: 'linguistics__linguistics', name: 'Linguistics', dots: 2, notes: 'French', desc: 'Ancient Greek' });
     // A rating the merit doesn't come in is refused.
     expect((await spend(p, {
       type: 'advantage', target: 'looks__beautiful',
@@ -294,6 +302,40 @@ describe('retainers are paid for by the route that creates them', () => {
     expect((await create(1)).statusCode).toBe(400); // 3 XP needed, 1 left
     const [[{ n }]] = await pool.query('SELECT COUNT(*) AS n FROM retainers WHERE character_id=?', [p.id]);
     expect(n).toBe(1);
+  });
+});
+
+describe('raising a merit or adding a separate one', () => {
+  const HAVEN = 'backgrounds_haven__haven';
+  const haven = (dots, extra = {}) => ({ id: HAVEN, name: 'Haven', dots, ...extra });
+  const buy = async (p, target, merits, dots) => {
+    const res = await spend(p, { type: 'advantage', target, dots, patchSheet: { advantages: { merits } } });
+    return [res.statusCode, JSON.parse(res.body).spent];
+  };
+  const dotsOf = async (p) => (await stored(p.id)).sheet.advantages.merits.map(m => m.dots);
+
+  it('three Haven 1, then any one of them raised, each paid by the dots added', async () => {
+    const p = await player({ sheet: { advantages: { merits: [haven(1, { desc: 'Loft' })], flaws: [] } } });
+    expect(await buy(p, HAVEN, [haven(1, { desc: 'Loft' }), haven(1, { instance: 2 })], 1)).toEqual([200, 3]);
+    expect(await buy(p, HAVEN, [haven(1, { desc: 'Loft' }), haven(1, { instance: 2 }), haven(1, { instance: 3 })], 1)).toEqual([200, 3]);
+    expect(await buy(p, HAVEN, [haven(1, { desc: 'Loft' }), haven(3, { instance: 2 }), haven(1, { instance: 3 })], 2)).toEqual([200, 6]);
+    expect(await buy(p, HAVEN, [haven(1, { desc: 'Loft' }), haven(3, { instance: 2 }), haven(2, { instance: 3 })], 1)).toEqual([200, 3]);
+    expect(await dotsOf(p)).toEqual([1, 3, 2]);
+  });
+
+  it('a merit from character creation (no id) is raised, not bought again', async () => {
+    const p = await player({ sheet: { advantages: { merits: [{ name: 'Haven', dots: 1, desc: 'Loft' }], flaws: [] } } });
+    expect(await buy(p, HAVEN, [haven(3, { desc: 'Loft' })], 2)).toEqual([200, 6]);
+    expect((await stored(p.id)).sheet.advantages.merits).toEqual([haven(3, { desc: 'Loft' })]);
+  });
+
+  it('Herd and personal merits stay one entry', async () => {
+    const herd = { id: 'backgrounds_herd__herd', name: 'Herd', dots: 1 };
+    const lang = { id: 'linguistics__linguistics', name: 'Linguistics', dots: 1 };
+    const p = await player({ sheet: { advantages: { merits: [{ name: 'Herd (migrating)', dots: 1 }, lang], flaws: [] } } });
+    expect((await buy(p, herd.id, [{ name: 'Herd (migrating)', dots: 1 }, herd], 1))[0]).toBe(400);
+    expect((await buy(p, lang.id, [lang, lang], 1))[0]).toBe(400);
+    expect(await dotsOf(p)).toEqual([1, 1]);
   });
 });
 

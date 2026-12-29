@@ -37,10 +37,15 @@ const SKILLS = [
   'Academics', 'Awareness', 'Finance', 'Investigation', 'Medicine', 'Occult', 'Politics', 'Science', 'Technology',
 ];
 const MAX_BLOOD_POTENCY = 10;
-// Backgrounds that can be held more than once as separate entries (two
-// different Contacts, a second Allies group). Mirrors the "Add as another
-// instance" option in MeritsBackgroundsSection.jsx; any other merit is one entry.
-const REPEATABLE_MERITS = ['Allies', 'Contacts', 'Resources', 'Retainers', 'Influence', 'Status'];
+// Backgrounds can be held more than once as separate entries (three Havens, two
+// different Contacts); any other merit is one entry that gets raised. Herd is
+// one entry too: feeding reads a single Herd, so a second would be XP for nothing.
+// Mirrored in front/src/utils/dotSpec.js.
+const isRepeatableMerit = (id) => /^backgrounds_/.test(id) && id !== 'backgrounds_herd__herd';
+// Is this sheet entry the catalog advantage `id`/`name`? Entries from character
+// creation may have no id: those match by name, ignoring a note in brackets.
+const plainName = (s) => String(s || '').replace(/\(.*?\)/g, '').trim().toLowerCase();
+const isSameAdvantage = (e, id, name) => (e?.id ? e.id === id : !!e?.name && plainName(e.name) === plainName(name));
 const RITUAL_KINDS = { ritual: ['blood_sorcery', 'Blood Sorcery'], ceremony: ['oblivion', 'Oblivion'] };
 
 const num = (v) => Number(v) || 0;
@@ -249,13 +254,14 @@ async function applyPurchase({ sheet: storedSheet, clan, body, isAdmin = false, 
         const holder = parent ? s?.[parent] : s;
         return Array.isArray(holder?.[key]) ? holder[key] : [];
       };
+      const isTarget = (e) => isSameAdvantage(e, target, item.name);
       let added = 0;
       let delta = 0;
-      const alreadyHeld = lists.some(loc => read(sheet, loc).some(e => e?.id === target));
+      const alreadyHeld = lists.some(loc => read(sheet, loc).some(isTarget));
       const merged = lists.map((loc) => {
         const stored = read(sheet, loc);
-        const storedT = stored.filter(e => e?.id === target);
-        const patchT = read(patch, loc).filter(e => e?.id === target);
+        const storedT = stored.filter(isTarget);
+        const patchT = read(patch, loc).filter(isTarget);
         if (patchT.length < storedT.length || patchT.length > storedT.length + 1) {
           fail(400, `Only one ${item.type.toLowerCase()} entry can be added at a time.`);
         }
@@ -269,12 +275,12 @@ async function applyPurchase({ sheet: storedSheet, clan, body, isAdmin = false, 
         });
         // Keep the stored order: non-target entries untouched, target entries replaced in place, new one appended.
         let t = 0;
-        const out = stored.map(e => (e?.id === target ? sanitizeEntry(patchT[t++], target) : e));
+        const out = stored.map(e => (isTarget(e) ? sanitizeEntry(patchT[t++], target) : e));
         while (t < patchT.length) out.push(sanitizeEntry(patchT[t++], target));
         return [loc, out];
       });
       if (added > 1) fail(400, `Only one ${item.type.toLowerCase()} entry can be added at a time.`);
-      if (!isFlaw && added && alreadyHeld && !REPEATABLE_MERITS.includes(item.name)) {
+      if (!isFlaw && added && alreadyHeld && !isRepeatableMerit(target)) {
         fail(400, `You already have ${item.name}; raise its rating instead of adding a second one.`);
       }
 
@@ -460,4 +466,4 @@ async function runPurchase({ pool, table, id, body, isAdmin, unlockedTo, logXp =
   }
 }
 
-module.exports = { findPower, applyPurchase, runPurchase, needsDowntime, PurchaseError, allowedDots, ATTRIBUTES, SKILLS, CATALOG, INGRAINED_FLAWS };
+module.exports = { findPower, applyPurchase, runPurchase, needsDowntime, PurchaseError, allowedDots, isRepeatableMerit, isSameAdvantage, ATTRIBUTES, SKILLS, CATALOG, INGRAINED_FLAWS };

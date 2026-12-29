@@ -222,7 +222,7 @@ describe('snow game routes', () => {
   it('flavor names: ghoul/retainer pools, visible Tremere only, first names', async () => {
     const [[a]] = await pool.query('SELECT id FROM characters WHERE user_id = ?', [alice.user.id]);
     await pool.query(
-      "INSERT INTO retainers (character_id, name, tier, sheet) VALUES (?, 'Vana Kostaki', 1, '{\"isGhoul\":true}'), (?, 'Leo Blackmore', 1, '{}'), (?, 'Migrated Retainer', 1, '{}')",
+      "INSERT INTO retainers (character_id, name, tier, sheet) VALUES (?, 'Vana Kostaki', 1, '{\"isGhoul\":true}'), (?, 'Leo Blackmore', 1, '{}'), (?, 'Retainer (unnamed)', 1, '{}')",
       [a.id, a.id, a.id]
     );
     await pool.query("INSERT INTO characters (user_id, name, clan, sheet, is_hidden) VALUES (?, 'Secret Warlock', 'Tremere', '{}', 1)", [nochar.user.id]);
