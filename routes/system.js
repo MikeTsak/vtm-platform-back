@@ -10,6 +10,7 @@ const { formatDate } = require('../services/format');
 const { DEFAULT_CORS_ORIGINS } = require('../config/cors');
 const { makeLimiter } = require('../services/guards');
 const { log } = require('../logger');
+const appVersion = require('../utils/appVersion');
 
 // This module lives in routes/, but the files it reads (views/, package.json)
 // sit at the application root.
@@ -84,19 +85,13 @@ module.exports = async function (fastify, opts) {
         }
       }
 
-      let version = '1.0.0';
-      try {
-        version = require('../package.json').version || '1.0.0';
-      } catch {
-        /* fallback */
-      }
-
       reply.header('Cache-Control', 'no-store');
       return reply.send({
         ok: true,
         db: dbOk,
         wiki_db: wikiDbOk,
-        version,
+        version: appVersion.version,
+        commit: appVersion.commit,
         env: process.env.NODE_ENV || 'stable',
         uptime_sec: Math.floor(process.uptime()),
         started_at: startedAt.toISOString(),
@@ -266,34 +261,7 @@ module.exports = async function (fastify, opts) {
         uptime: process.uptime()
       };
 
-      // Try to get package version
-      try {
-        const packageJson = require('../package.json');
-        enhancedInfo.app = {
-          version: packageJson.version,
-          name: packageJson.name
-        };
-      } catch (e) {
-        enhancedInfo.app = {
-          version: 'unknown',
-          name: 'back'
-        };
-      }
-
-      // Version & Git Hash (falls back to version when deployed without .git)
-      try {
-        const gitHead = fs.readFileSync(path.join(process.cwd(), '.git', 'HEAD'), 'utf8').trim();
-        let gitHash = 'unknown';
-        if (gitHead.startsWith('ref: ')) {
-          const refPath = gitHead.replace('ref: ', '');
-          gitHash = fs.readFileSync(path.join(process.cwd(), '.git', refPath), 'utf8').trim().substring(0, 7);
-        } else {
-          gitHash = gitHead.substring(0, 7);
-        }
-        enhancedInfo.app.gitHash = gitHash;
-      } catch (e) {
-        enhancedInfo.app.gitHash = `v${enhancedInfo.app.version || '1.0.0'}`;
-      }
+      enhancedInfo.app = { name: 'back', version: appVersion.version, gitHash: appVersion.commit };
 
       // Socket.io Info
       if (fastify.io) {
@@ -387,7 +355,6 @@ module.exports = async function (fastify, opts) {
     const dbStatusStr = dbStatus === 'OK' ? `OK (${dbLatencyMs}ms)` : dbStatus;
     const wikiDbStatusStr = wikiDbStatus === 'OK' ? `OK (${wikiDbLatencyMs}ms)` : wikiDbStatus;
     const socketUsersStr = (enhancedInfo.sockets?.connected !== undefined) ? `${enhancedInfo.sockets.connected} Connected Users` : 'N/A';
-    const gitHashStr = enhancedInfo.app?.gitHash || 'unknown';
 
     // JSON Content Negotiation
     const acceptHeader = req.headers.accept || '';
@@ -421,7 +388,7 @@ module.exports = async function (fastify, opts) {
       .replace('{{SYSTEM_CLASS}}', systemClass)
       .replace('{{SYSTEM_STATUS}}', systemStatus)
       .replaceAll('{{APP_NAME}}', 'Erebus API')
-      .replaceAll('{{APP_VERSION}}', (enhancedInfo.app || {}).version || '1.0.0')
+      .replaceAll('{{APP_VERSION}}', appVersion.label)
       .replace('{{NODE_ENV}}', process.env.NODE_ENV || 'stable')
       .replace('{{STARTED_AT}}', formatDate(startedAt))
       .replace('{{NOW}}', formatDate(new Date()))
@@ -452,7 +419,6 @@ module.exports = async function (fastify, opts) {
       .replace('{{NTFY_CLASS}}', ntfyClass)
       .replace('{{NTFY_STATUS}}', ntfyStatus)
       .replace('{{CORS_STATUS}}', corsStatus)
-      .replaceAll('{{GIT_HASH}}', gitHashStr)
       .replace('{{SOCKET_USERS}}', socketUsersStr)
       .replace('{{REQ_IP}}', req.ip)
       .replace('{{ERRORS}}', errorsHtml);

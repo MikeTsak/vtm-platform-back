@@ -5,13 +5,14 @@
  * Direct FTP deployment to Plesk server:
  *   1. Connects to FTPS and cross-references local package.json dependencies against remote
  *      If new packages were installed locally, blocks deploy with instructions to install on server
- *   2. Bumps semantic version in package.json and generates version.json (counted from the last Git tag)
- *   3. Generates the latest OpenAPI spec (swagger autogen) with new version
+ *   2. Bumps semantic version in package.json (counted from the last Git tag)
+ *   3. Generates the latest OpenAPI spec (swagger autogen) with new version, commits both files
+ *      and writes version.json (not in Git) with that commit, for /api/health and the status page
  *   4. Scans files respecting .gitignore and safety exclusions (.env, node_modules, etc.)
  *   5. Uploads changed/new files to the server via FTPS (basic-ftp)
  *   6. Restarts Phusion Passenger (touching tmp/restart.txt over FTP)
  *   7. Verifies the production API health endpoint responds with database connected and target version live
- *   8. Commits the version files and tags the commit (v1.0.382), so every live version has its code in Git.
+ *   8. Tags the commit (v1.0.382), so every live version has its code in Git.
  *      `git push` sends the tag too. A deploy that fails leaves no tag and the next try reuses its number.
  *
  * Stops at once if anything is uncommitted: what goes live must be in Git.
@@ -48,7 +49,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import ignore from 'ignore';
-import { uncommitted, nextVersion, commitRelease, tagRelease } from './release.mjs';
+import { uncommitted, nextVersion, headCommit, commitRelease, tagRelease } from './release.mjs';
 
 const execFileP = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -184,8 +185,8 @@ const currentVersion = pkgData.version || '1.0.0';
 const localDependencies = pkgData.dependencies || {};
 
 /* ------------------------------------------- what goes live must be in Git --- */
-// Written by this script; committed after a successful deploy.
-const RELEASE_FILES = ['package.json', 'version.json', 'swagger_output.json'];
+// Written and committed by this script.
+const RELEASE_FILES = ['package.json', 'swagger_output.json'];
 const dirty = BACKUP_ONLY ? [] : uncommitted(ROOT, RELEASE_FILES);
 if (dirty.length) {
   const list = [...dirty.slice(0, 15), ...(dirty.length > 15 ? [`and ${dirty.length - 15} more`] : [])];
@@ -526,13 +527,6 @@ if (!NO_BUMP && !DRY_RUN) {
   pkgData.version = targetVersion;
   fs.writeFileSync(PKG_FILE, JSON.stringify(pkgData, null, 2) + '\n');
 
-  const versionRecord = {
-    version: targetVersion,
-    bump: BUMP_TYPE,
-    deployed_at: nowIso(),
-    environment: 'production',
-  };
-  fs.writeFileSync(path.join(ROOT, 'version.json'), JSON.stringify(versionRecord, null, 2) + '\n');
   console.log(`  version: ${c.dim(currentVersion)} updated to ${c.boldCyan(targetVersion)}`);
 } else if (DRY_RUN && !NO_BUMP) {
   console.log(`  dry run: version would update from ${c.dim(currentVersion)} to ${c.boldCyan(bumpedVersion)}`);
@@ -549,6 +543,19 @@ if (!NO_SWAGGER && !DRY_RUN) {
   } catch (err) {
     console.log(c.yellow(`skipped (warning: ${err.message})`));
   }
+}
+
+/* ------------------------------------------------- commit the version --- */
+// Before the upload, so the server can say which commit it runs ("+" = with uncommitted changes).
+let commit = '';
+if (!DRY_RUN) {
+  try {
+    if (!dirty.length) commitRelease(ROOT, targetVersion, RELEASE_FILES);
+    commit = headCommit(ROOT) + (dirty.length ? '+' : '');
+  } catch (err) {
+    die(`could not commit the new version: ${String(err.stderr || err.message).trim()}`);
+  }
+  fs.writeFileSync(path.join(ROOT, 'version.json'), JSON.stringify({ version: targetVersion, commit, deployed_at: nowIso() }, null, 2) + '\n');
 }
 
 /* --------------------------------------------------------- scan files --- */
@@ -591,6 +598,7 @@ if (fs.existsSync(gitignorePath)) {
   ig.add(fs.readFileSync(gitignorePath, 'utf8'));
 }
 ig.add(HARD_IGNORES);
+ig.add('!version.json'); // not in Git, but the server needs it
 
 async function walk(dir, baseDir) {
   const entries = await fsp.readdir(dir, { withFileTypes: true });
@@ -639,7 +647,7 @@ async function fileHash(filePath) {
 
 console.log(
   `\n  ${DRY_RUN ? c.boldYellow('DRY RUN: ') : ''}deploying backend files\n` +
-    `  version: ${c.boldCyan(targetVersion)}\n` +
+    `  version: ${c.boldCyan(targetVersion)}${commit ? ` (${commit})` : ''}\n` +
     `  source:  ${c.dim(ROOT)}\n` +
     `  target:  ${c.cyan(`${USER}@${HOST}:${PORT}${REMOTE_ROOT || '/'}`)} (${SECURE === true ? 'FTPS' : SECURE === 'implicit' ? 'FTPS implicit' : 'plain FTP'})\n` +
     `  api:     ${c.cyan(API)}\n`,
@@ -812,11 +820,10 @@ await runRestartFlow(targetVersion);
 // The deploy is already live here, so a Git problem is a warning, not a failure.
 if (!dirty.length) {
   try {
-    commitRelease(ROOT, targetVersion, RELEASE_FILES);
-    const { tag, isNew, changes } = tagRelease(ROOT, targetVersion);
+    const { tag, isNew, changes } = tagRelease(ROOT, targetVersion, commit);
     if (isNew) console.log(`  tagged ${c.boldGreen(tag)}, ${changes.length} changes. Send it to GitHub with: ${c.boldCyan('git push')}\n`);
   } catch (err) {
-    printWarning(`v${targetVersion} is live, but recording it in Git failed`, [String(err.stderr || err.message).trim()]);
+    printWarning(`v${targetVersion} is live, but tagging it in Git failed`, [String(err.stderr || err.message).trim()]);
   }
 }
 
@@ -833,6 +840,7 @@ async function health() {
       ok: b.ok === true,
       db: Boolean(b.db),
       version: b.version || null,
+      commit: b.commit || null,
       uptime: b.uptime_sec ?? 0,
       startedAt: b.started_at,
       env: b.env || 'unknown',
@@ -973,7 +981,7 @@ async function runRestartFlow(expectedVersion = null) {
         c.boldGreen('========================================================================\n') +
         c.boldGreen('  DEPLOY SUCCESSFUL\n') +
         c.boldGreen('========================================================================\n') +
-        `  ${c.bold('version:')}        ${c.boldCyan(finalHealth.version || expectedVersion || '1.0.0')}\n` +
+        `  ${c.bold('version:')}        ${c.boldCyan(finalHealth.version || expectedVersion || '1.0.0')}${finalHealth.commit ? ` (${finalHealth.commit})` : ''}\n` +
         `  ${c.bold('server restart:')} ${c.green(`verified in ${totalElapsed}s`)}\n` +
         `  ${c.bold('health status:')}  ${c.boldGreen('ok')}\n` +
         `  ${c.bold('database:')}       ${c.boldGreen('ok')}\n` +

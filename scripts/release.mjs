@@ -33,6 +33,9 @@ export function nextVersion(cwd, current, type = 'patch') {
   return n.map((x, k) => (k < i ? x : k === i ? x + 1 : 0)).join('.');
 }
 
+/** The commit that is checked out, as "abc1234". */
+export const headCommit = (cwd) => git(cwd, 'rev-parse', '--short', 'HEAD');
+
 /** Commits just these files, if they changed. */
 export function commitRelease(cwd, version, files) {
   if (!git(cwd, 'status', '--porcelain', '--', ...files)) return;

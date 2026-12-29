@@ -52,3 +52,6 @@ pnpm-lock.yaml
 
 # Database backups (scripts/backup-db.js)
 backups/
+
+# Written by scripts/deploy.mjs for the server
+version.json

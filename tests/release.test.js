@@ -50,6 +50,7 @@ it('commits only the release files, and tags with the changes since the last one
   expect(r.uncommitted(dir)).toEqual(['other.js']);
   r.commitRelease(dir, '1.0.11', ['package.json']); // a retry: nothing left to commit
   expect(git('log', '-1', '--format=%s')).toBe('chore: release v1.0.11');
+  expect(git('rev-parse', 'HEAD').startsWith(r.headCommit(dir))).toBe(true);
 
   expect(r.tagRelease(dir, '1.0.11').changes).toEqual(['feat: b', 'fix: a']);
   expect(git('tag', '-l', '--format=%(contents:body)', 'v1.0.11')).toBe('- feat: b\n- fix: a');

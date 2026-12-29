@@ -308,12 +308,12 @@ Production runs on Plesk under Phusion Passenger. `npm run deploy` does the whol
 
 1. Triggers a production database backup (`--no-backup` to skip).
 2. Blocks the deploy if `package.json` adds dependencies the server doesn't have yet (`--skip-deps-check` to bypass).
-3. Bumps the version in `package.json` and `version.json`, counting from the last Git tag (`--bump minor`, or `--no-bump`).
-4. Regenerates the Swagger spec.
+3. Bumps the version in `package.json`, counting from the last Git tag (`--bump minor`, or `--no-bump`).
+4. Regenerates the Swagger spec, commits both, and writes `version.json` (gitignored) with the commit, which `/api/health` and the status page show as `1.0.382 (abc1234)`.
 5. Uploads only changed files over FTPS, tracked by hash in `.deploy-manifest.json`.
 6. Touches `tmp/restart.txt` to reload Passenger.
 7. Polls `https://api.attlarp.gr/api/health` until the new version reports in with a live database connection.
-8. Commits the version files and tags the commit, for example `v1.0.382`. A failed deploy gets no tag and the next try reuses its number.
+8. Tags the commit, for example `v1.0.382`. A failed deploy gets no tag and the next try reuses its number.
 
 Afterwards, `git push` (with `git config push.followTags true`, once per clone) sends the tag. `git log v1.0.381..v1.0.382 --oneline` lists what changed.
 
