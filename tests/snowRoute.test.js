@@ -189,7 +189,11 @@ describe('snow game routes', () => {
     await rewindMs(alice, 'tick_ms', 24 * 3600);
     const me = (await call(alice, 'GET', '/api/snow/me')).json();
     expect(me.away.secs).toBe(g.OFFLINE_CAP_SECS);
-    expect(me.balance - before.balance).toBeCloseTo(0.1 * g.OFFLINE_CAP_SECS * before.mult, 0); // achievements add %
+    // on a double-snow day (24 and 31 Dec) the part of those 8 hours after midnight counts twice
+    const now = Date.now();
+    const today = g.eventDay(now) ? Math.min(g.OFFLINE_CAP_SECS, (now - g.athens(now).dayStart) / 1000) : 0;
+    const paid = g.OFFLINE_CAP_SECS + today * (g.EVENT_MULT - 1);
+    expect(me.balance - before.balance).toBeCloseTo(0.1 * paid * before.mult, 0); // achievements add %
   });
 
   it('buys 10 helpers at once for the summed price, and refuses other amounts', async () => {
@@ -415,13 +419,13 @@ describe('snow extras', () => {
   it('secret badges stay masked until earned and only feed the Diablerie bonus', async () => {
     const me = (await call(alice, 'GET', '/api/snow/me')).json();
     const secrets = me.achievements.filter((a) => a.secret);
-    expect(secrets.length).toBe(g.SECRET_IDS.size);
+    expect(secrets.length).toBe(g.SECRET_IDS.size - g.EVENT_BADGE_IDS.size); // event badges are not even listed as ???
     // the 8-hour away test above earned long_sleep; the rest stay masked
     expect(secrets.find((a) => a.id === 'long_sleep')).toMatchObject({ earned: true, name: 'Ύπνος του Δικαίου' });
     for (const a of secrets.filter((x) => !x.earned)) {
       expect(a).toEqual({ id: expect.stringMatching(/^secret-\d+$/), secret: true, name: '???', desc: 'A secret badge.', earned: false });
     }
-    expect(JSON.stringify(me)).not.toMatch(/night_owl|claws_only|kotes_13|carol_perfect/); // not even the ids
+    expect(JSON.stringify(me)).not.toMatch(/night_owl|claws_only|kotes_13|carol_perfect|ski_beat/); // not even the ids
     expect(me.blood_bonus).toBeCloseTo(g.PRESTIGE_BONUS * (me.prestige + secrets.filter((a) => a.earned).length));
   });
 

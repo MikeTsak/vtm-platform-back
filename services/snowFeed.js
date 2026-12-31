@@ -32,12 +32,13 @@ function moment(e, n) {
     case 'helper': return `${n} just hired ${HELPER_NAME.get(e.ref)}.`;
     case 'diablerie': return `${n} committed Diablerie (level ${e.ref}). Nobody saw anything.`;
     // badges earned by gifting would date a secret admirer's gift: never announced (a plain gift has its own line)
-    case 'badge': if (GIFT_BADGES.has(e.ref)) return null; return game.SECRET_IDS.has(e.ref) ? `${n} found a secret badge.` : `${n} earned «${BADGE_NAME.get(e.ref) || e.ref}».`;
+    case 'badge': if (GIFT_BADGES.has(e.ref) || game.EVENT_BADGE_IDS.has(e.ref)) return null; return game.SECRET_IDS.has(e.ref) ? `${n} found a secret badge.` : `${n} earned «${BADGE_NAME.get(e.ref) || e.ref}».`;
     case 'golden': return e.ref === 'lucky' ? `${n} caught a golden flake worth ${big(e.amount)} snow.` : `${n} caught a golden flake: ${game.BUFFS[e.ref]?.name || e.ref}!`;
     case 'hunter': return e.ref === 'win' ? `${n} outran the Hunters and kept the snow.` : `The Hunters caught ${n}. Thoughts and prayers.`;
     case 'beast': return `${n} frenzied over snow. Give them some space.`;
     case 'perk': return `${n} sealed a Blood Bond: ${PERK_NAME.get(e.ref) || e.ref}.`;
     case 'gift': return `${n} sent someone snow. ΑΑΔΕ took its 10%.`;
+    case 'ski_podium': return `${n} closed Κατάβαση στην Πάρνηθα in ${{ 1: 'first', 2: 'second', 3: 'third' }[e.ref] || 'some'} place.`;
     case 'breach': return e.ref === 'fail' ? `Footprints in the snow outside ${n}'s haven. The Sheriff is asking questions.` : null;
     default: return null;
   }
@@ -120,7 +121,7 @@ async function buildFeed(pool, { season, charId }, nowMs = Date.now()) {
   const [evs] = await pool.query(
     `SELECT character_id, kind, ref, amount FROM snow_events
       WHERE season = ? AND character_id <> ? AND at_utc >= UTC_TIMESTAMP(3) - INTERVAL 2 HOUR
-        AND kind IN ('unlock', 'tool', 'helper', 'diablerie', 'badge', 'golden', 'hunter', 'beast', 'perk', 'gift', 'breach')
+        AND kind IN ('unlock', 'tool', 'helper', 'diablerie', 'badge', 'golden', 'hunter', 'beast', 'perk', 'gift', 'breach', 'ski_podium')
       ORDER BY id DESC LIMIT 200`,
     [season, charId]
   );

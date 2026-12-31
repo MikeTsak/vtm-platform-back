@@ -273,6 +273,12 @@ const JOBS = [
     },
   },
   {
+    // Κατάβαση στην Πάρνηθα (services/snowSki.js): when the last ski day has closed, the top three of
+    // the score board. The latch (the day paid) is written before the prizes.
+    name: 'snow-ski-podium', label: 'Κατάβαση podium', cron: '*/10 * * * *', boot: true, maxGapMin: 60,
+    run: () => require('../services/snowSki').payPodium(pool, { getSetting, getSettingStrict, setSetting }),
+  },
+  {
     // Gzipped SQL dump to back/backups (scripts/backup-db.js), pruned past the
     // retention window. The newest dump on disk is the latch (shared by every
     // process; a pre-deploy backup counts too). Runs on schedule and 2 min after

@@ -73,7 +73,7 @@ async function buildSnowStats(pool, now = new Date(), opts = {}) {
     const f = firsts.get(key);
     return f ? { id, kind: 'award', title, icon, name: f.p.c.name, user: f.p.c.user, value: `${what}, ${WHEN.format(f.at)}` } : null;
   };
-  const firstBadges = game.ACHIEVEMENTS.filter((a) => firsts.has(`badge:${a.id}`))
+  const firstBadges = game.ACHIEVEMENTS.filter((a) => !a.event && firsts.has(`badge:${a.id}`))
     .map((a) => { const f = firsts.get(`badge:${a.id}`); return { name: f.p.c.name, user: f.p.c.user, value: `${a.secret ? 'a secret badge' : a.name} · ${WHEN.format(f.at)}` }; }); // posters never spoil a secret
 
   const [acts] = await pool.query(
@@ -144,6 +144,7 @@ async function buildSnowStats(pool, now = new Date(), opts = {}) {
   const haven = (await buildHavenStats(pool, now, opts.strikeId || null)).sections;
 
   const grass = await grassCards(pool, season, now, award, WHEN);
+  const ski = await skiCards(pool, season, award);
 
   const sections = [
     section('season', `Χειμώνας ${season}`, 'fa-moon', [
@@ -176,7 +177,7 @@ async function buildSnowStats(pool, now = new Date(), opts = {}) {
       award('snow.a.upgrades', 'Best equipped', 'fa-screwdriver-wrench', ranked('upgrades'), (n) => `${num(n)} upgrades`),
       award('snow.a.tool', 'Best tool in the shed', 'fa-chess-rook', ranked('tool'), (n) => toolName(n)),
       award('snow.a.diablerie', 'Deepest Diablerie', 'fa-droplet', ranked('prestige'), (n) => `level ${num(n)}. Ask no questions.`),
-      award('snow.a.badges', 'Badge collector', 'fa-star', players.map((p) => ({ c: p.c, n: p.badges.length })).filter((e) => e.n).sort((a, b) => b.n - a.n), (n) => `${n} of ${game.ACHIEVEMENTS.length} badges`),
+      award('snow.a.badges', 'Badge collector', 'fa-star', players.map((p) => ({ c: p.c, n: p.badges.filter((id) => !game.EVENT_BADGE_IDS.has(id)).length })).filter((e) => e.n).sort((a, b) => b.n - a.n), (n) => `${n} of ${game.ACHIEVEMENTS.length - game.EVENT_BADGE_IDS.size} badges`),
       award('snow.a.golden', 'Golden eye', 'fa-wand-magic-sparkles', ranked('golden'), (n) => `${num(n)} golden flakes. Suspiciously lucky.`),
       award('snow.a.hunter', 'Outran the Hunters', 'fa-shield-halved', ranked('hunterWins'), (n) => `${num(n)} red flakes won`),
       award('snow.a.unlucky', 'Caught by the Hunters', 'fa-triangle-exclamation', ranked('hunterLosses'), (n) => `${num(n)} red flakes lost. Thoughts and prayers.`),
@@ -214,6 +215,7 @@ async function buildSnowStats(pool, now = new Date(), opts = {}) {
     market,
     kalanda,
     grass,
+    ski,
   ].filter((sec) => sec?.cards.length);
 
   return { season, season_ends: ends.toISOString(), period_label: `Season ${season} · ${DAY.format(new Date())}`, players: players.length, sections };
@@ -540,6 +542,41 @@ async function grassPlayers(pool, season, nowMs) {
       clicks: game.stat(s, 'grass_clicks'), play: game.stat(s, 'grass_play_s'), crew: game.GRASS_HELPERS.map((h) => game.grassOwned(s, h.id)) };
   }).sort((a, b) => b.grass - a.grass || a.id - b.id);
 }
+// Κατάβαση στην Πάρνηθα (services/snowSki.js): everyone who finished a run, best distance first.
+async function skiPlayers(pool, season) {
+  const [rows] = await pool.query(
+    `SELECT g.character_id, JSON_QUERY(g.stats, '$.ski') AS ski, c.name, c.user_id
+       FROM snow_game g JOIN ${game.CHARS_SQL} c ON c.id = g.character_id
+      WHERE g.season = ? AND JSON_VALUE(g.stats, '$.ski.best') > 0 AND ${game.scoredSql()}`,
+    [season]
+  );
+  return rows.map((r) => {
+    const k = game.parseStats(r.ski);
+    const n = (x) => Number(x) || 0;
+    return { id: r.character_id, name: r.name, user: r.user_id > 0 ? r.user_id : null, best: n(k.best), runs: n(k.runs), metres: n(k.metres), beat: n(k.beat), gates: n(k.gates), score: n(k.score), rodia: n(k.rodia), combo: n(k.combo) };
+  }).sort((a, b) => b.best - a.best || a.id - b.id);
+}
+async function skiCards(pool, season, award) {
+  const all = await skiPlayers(pool, season);
+  if (!all.length) return null;
+  const sum = (k) => all.reduce((a, p) => a + p[k], 0);
+  const ranked = (k) => all.filter((p) => p[k] > 0).sort((a, b) => b[k] - a[k]).map((p) => ({ c: { name: p.name, clan: null, user: p.user }, n: p[k] }));
+  return section('ski', 'Κατάβαση στην Πάρνηθα', 'fa-moon', [
+    hero('snow.s.total', 'Metres skied down Πάρνηθα', num(sum('metres')), `by ${num(all.length)} ${all.length === 1 ? 'vampire' : 'vampires'} racing the sunrise`),
+    tiles('snow.s.tiles', 'The slope', [
+      { label: 'Runs finished', value: num(sum('runs')) },
+      { label: 'Runs ahead of the Θηριάνθρωπος', value: num(sum('beat')), sub: 'he is fine with it' },
+      { label: '2-0-2-7 collected', value: num(sum('gates')) },
+    ]),
+    award('snow.s.score', 'High score', 'fa-star', ranked('score'), (n) => `${num(n)} points in one run`),
+    award('snow.s.champ', 'Longest run', 'fa-crown', ranked('best'), (n) => `${num(n)} metres before the sun`),
+    award('snow.s.combo', 'Longest combo', 'fa-burst', ranked('combo'), (n) => `${num(n)} things in a row without a fall`),
+    award('snow.s.beat', 'More chill than the Θηριάνθρωπος', 'fa-paw', ranked('beat'), (n) => `ahead of him ${num(n)} ${n === 1 ? 'time' : 'times'}`),
+    list('snow.s.scores', 'High scores', ranked('score').slice(0, 15).map((e) => ({ name: e.c.name, user: e.c.user, value: num(e.n) }))),
+    list('snow.s.board', 'Longest runs', all.slice(0, 15).map((p) => ({ name: p.name, user: p.user, value: `${num(p.best)} m` }))),
+    bars('snow.s.runs', 'Runs', ranked('runs').slice(0, 15).map((e) => ({ label: e.c.name, user: e.c.user, value: e.n })), 'runs'),
+  ]);
+}
 async function grassCards(pool, season, now, award, WHEN) {
   const all = (await grassPlayers(pool, season, now.getTime())).map((p) => ({ ...p, hired: p.crew.reduce((a, b) => a + b, 0) }));
   if (!all.length) return null;
@@ -573,4 +610,4 @@ async function grassCards(pool, season, now, award, WHEN) {
   ]);
 }
 
-module.exports = { buildSnowStats, grassPlayers, big };
+module.exports = { buildSnowStats, grassPlayers, skiPlayers, big };

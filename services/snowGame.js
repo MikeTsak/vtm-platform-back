@@ -495,8 +495,12 @@ const ACHIEVEMENTS = [
   { id: 'carol_band', secret: true, name: 'Όλη η Ορχήστρα', desc: 'Play the τρίγωνο, the bass and the second voice in Κάλαντα.', test: (s) => Array.isArray(s.stats?.carol_parts) && s.stats.carol_parts.length >= 3 },
   { id: 'carol_host', secret: true, name: 'Ανοιχτή Πόρτα', desc: 'Answer 5 παρέες that sang at your door.', test: (s) => stat(s, 'carol_answers') >= 5 },
   { id: 'long_sleep', secret: true, name: 'Ύπνος του Δικαίου', desc: 'Stay away long enough that your helpers stop working.', test: (s) => stat(s, 'long_sleep') >= 1 },
+  // `event`: not even a "???" row, a count or a news line says it exists until the player has it (user rule 12-16)
+  { id: 'ski_beat', secret: true, event: true, name: 'Πιο Χαλαρός από τον Θηριάνθρωπο', desc: 'Leave the Θηριάνθρωπος to his view at 2,027 metres and ski on.', test: (s) => Number(s.stats?.ski?.beat) >= 1 },
+  { id: 'ski_champ', secret: true, event: true, name: 'Πρωτοχρονιά στην Κορυφή', desc: 'Close the first day of the year on top of the Κατάβαση score board.', test: (s) => Number(s.stats?.ski?.champ) >= 1 },
 ];
 const SECRET_IDS = new Set(ACHIEVEMENTS.filter((a) => a.secret).map((a) => a.id));
+const EVENT_BADGE_IDS = new Set(ACHIEVEMENTS.filter((a) => a.event).map((a) => a.id));
 
 // A new Athens night with the game open: counts toward nights_20.
 function noteNight(s, nowMs) {
@@ -593,5 +597,5 @@ module.exports = {
   BREACH_HALT_SECS, PRESTIGE_UNIT, PRESTIGE_BONUS, PERKS, PERK_BY_ID, hungerPerClick, keptUpgrades, BUY_COUNTS, helperPriceN, hasPerk, perkRank, perkCost, keepShare, breachHaltSecs, luckySecs, buffProd, upgradePrice, offlineCap, startTool, prestigeNeed, repairPotency, noteNight, GIFT_MAX_SHARE, GIFT_MIN, GIFT_TAX, GIFT_COOLDOWN_SECS, HUNTER_TITHE, EVENT_MULT,
   toolAt, nextToolPrice, parseHelpers, parseList, parseStats, stat, bump, helperPrice, helperMult, prestigeFor, mult,
   perSec, perClick, buffActive, beastActive, halted, factorAt, eventDay, grassDay, grassNow, GRASS_TOOLS, GRASS_HELPERS, grassOwned, grassPrice, grassRate, grassTouch, growGrass, athens, produced, allowedClicks, hungerNow, feedHunger,
-  rollGolden, rollHunter, adventToday, adventPresent, checkAchievements, SECRET_IDS, LIVE, LIVE_MAX_MIN, STORM_MULT, STRIKE_DUES_SHARE, STRIKE_DUES_MIN, STRIKE_TIERS, strikePay, strikeActive, parseStrike, strikeRefund, RAIN_COOLDOWN_SECS, RAIN_LUCKY_SHARE, GOBLIN_CAP, GOBLIN_GAP_MS, GOBLIN_SECS, GOBLIN_MIN, liveActive, parseLive, secretCount, bloodBonus, seasonKey, seasonEnd, seasonOpen, seasonFinished, notePlay, activeSql, scoredSql, savedSql, notAdminSql, THYMIOS, ESPA, CHARS_SQL,
+  rollGolden, rollHunter, adventToday, adventPresent, checkAchievements, SECRET_IDS, EVENT_BADGE_IDS, LIVE, LIVE_MAX_MIN, STORM_MULT, STRIKE_DUES_SHARE, STRIKE_DUES_MIN, STRIKE_TIERS, strikePay, strikeActive, parseStrike, strikeRefund, RAIN_COOLDOWN_SECS, RAIN_LUCKY_SHARE, GOBLIN_CAP, GOBLIN_GAP_MS, GOBLIN_SECS, GOBLIN_MIN, liveActive, parseLive, secretCount, bloodBonus, seasonKey, seasonEnd, seasonOpen, seasonFinished, notePlay, activeSql, scoredSql, savedSql, notAdminSql, THYMIOS, ESPA, CHARS_SQL,
 };

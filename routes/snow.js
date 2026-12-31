@@ -19,7 +19,7 @@ const { getSetting, setSetting } = require('../utils/settings');
 const { bannerEmitter } = require('../services/banner');
 const game = require('../services/snowGame');
 const { isAdmin } = require('../services/guards');
-const { buildSnowStats, grassPlayers } = require('../services/snowStats');
+const { buildSnowStats, grassPlayers, skiPlayers } = require('../services/snowStats');
 const { buildFeed, big } = require('../services/snowFeed');
 const casino = require('../services/snowCasino');
 const poker = require('../services/snowPoker');
@@ -28,6 +28,7 @@ const roulette = require('../services/snowRoulette');
 const carols = require('../services/snowCarols');
 const ely = require('../services/snowElysium');
 const mkt = require('../services/snowMarket');
+const ski = require('../services/snowSki');
 const paper = require('../services/snowPaper');
 const { parseSheet } = require('../utils/sheet');
 const { sendPushNotification } = require('../services/push');
@@ -243,6 +244,8 @@ module.exports = async function (fastify, opts) {
       if (strike && ely.founded(s.stats.ely) && s.stats.ely.sid === strike.id) ely.settle(s.stats.ely, now, strike); // the snow waits in the rooms for a tap
       const repaired = game.repairPotency(s);
       if (repaired) s.log('repair', 'potency', repaired);
+      s.podium = ski.collect(s, game.perSec(s)); // Κατάβαση: a top three place waiting to be paid
+      if (s.podium) s.log('ski_podium', s.podium.place, s.podium.amount);
 
       const out = (await act(s, now, conn, pre)) || {};
       if (out.fail) { await conn.rollback(); return { fail: out.fail }; }
@@ -332,6 +335,7 @@ module.exports = async function (fastify, opts) {
       unlocked: s.unlocked,
       balance: s.balance,
       total: s.total,
+      ski_prize: s.podium || undefined, // Κατάβαση: a top three place, paid just now
       tool: s.tool,
       per_sec: game.perSec(s) * game.factorAt(s, now, game.eventDay(now) ? now : null, s.live, s.strike),
       live: liveOut(s.live, now),
@@ -375,7 +379,7 @@ module.exports = async function (fastify, opts) {
         .map((u) => ({ ...u, price: game.upgradePrice(s, u), owned: s.upgrades.includes(u.id) })),
       // an unearned secret badge shows nothing but that it exists: not even its id (readable in the
       // browser's network tab), only a running number
-      achievements: game.ACHIEVEMENTS.map(({ test, ...a }, k) => {
+      achievements: game.ACHIEVEMENTS.filter((a) => !a.event || s.achievements.includes(a.id)).map(({ test, event, ...a }, k) => {
         const earned = s.achievements.includes(a.id);
         return a.secret && !earned ? { id: `secret-${k}`, secret: true, name: '???', desc: 'A secret badge.', earned } : { ...a, earned };
       }),
@@ -391,6 +395,7 @@ module.exports = async function (fastify, opts) {
       casino: await casinoView(s, now),
       // Κάλαντα: only on a carol day, like the casino (nothing at all on other days)
       carols: (await carolDays()).includes(game.athens(now).date) ? { open: true } : undefined,
+      ski: (await skiDays()).includes(game.athens(now).date) ? { open: true } : undefined, // Κατάβαση στην Πάρνηθα: the same
       // the stock market: from its opening to the season's end (results after Christmas), nothing before
       market: await marketTab(now),
       gift_bonus: s.stats.tgift_on ? Number(s.stats.tgift) || 0 : 0,
@@ -1191,9 +1196,9 @@ module.exports = async function (fastify, opts) {
   tableRoutes('/api/snow/bj', bjm, 'table');
 
   // Admin > Snow and the admin Calendar both edit these lists (Athens dates):
-  // Mike's Casino days and Κάλαντα days.
-  const dayRoutes = (path, key) => {
-    fastify.get(`/api/admin/snow/${path}`, adminOnly, async () => ({ days: casino.parseDays(await getSetting(key, '[]')) }));
+  // Mike's Casino days, Κάλαντα days and Κατάβαση days.
+  const dayRoutes = (path, key, dflt = '[]') => {
+    fastify.get(`/api/admin/snow/${path}`, adminOnly, async () => ({ days: casino.parseDays(await getSetting(key, dflt)) }));
     fastify.post(`/api/admin/snow/${path}`, adminOnly, async (req, reply) => {
       const days = req.body?.days;
       if (!Array.isArray(days) || days.length > 400) return reply.code(400).send({ error: 'Send a list of dates.' });
@@ -1205,6 +1210,65 @@ module.exports = async function (fastify, opts) {
   };
   dayRoutes('casino-days', 'snow_casino_days');
   dayRoutes('carol-days', 'snow_carol_days');
+  dayRoutes('ski-days', 'snow_ski_days', ski.DEFAULT_DAYS);
+
+  // ── Κατάβαση στην Πάρνηθα (services/snowSki.js) ──
+  const skiDays = async () => casino.parseDays(await getSetting('snow_ski_days', ski.DEFAULT_DAYS));
+  // Everyone's longest run, one query per 3 s for everybody (like the grass board).
+  let skiBoard = null;
+  const skiRows = (season) => {
+    if (skiBoard?.season !== season || Date.now() - skiBoard.at >= cacheMs(3000)) {
+      const p = skiPlayers(pool, season);
+      skiBoard = { season, at: Date.now(), p };
+      p.catch(() => { skiBoard = null; });
+    }
+    return skiBoard.p;
+  };
+  const skiInfo = async (ids, stats, date) => ({
+    seed: ski.seedFor(date), speed: ski.SPEED, sun: ski.SUN, stop: ski.STOP, digit_gap: ski.DIGIT_GAP, pay: ski.PAY_MIN, paid_runs: ski.PAID_RUNS,
+    power: ski.POWER, cousin: ski.COUSIN, score: ski.SCORE, podium: ski.PODIUM_MIN,
+    paid_left: Math.max(0, ski.PAID_RUNS - (stats.ski?.day === date ? Number(stats.ski.paid) || 0 : 0)),
+    mine: { ...Object.fromEntries(['best', 'score', 'rodia', 'combo', 'runs'].map((k) => [k, Number(stats.ski?.[k]) || 0])), last: Array.isArray(stats.ski?.last) ? stats.ski.last : [] },
+    board: (await skiRows(ids.season)).map((x) => ({ name: x.name, best: x.best, score: x.score, me: x.id === ids.charId })), // by distance; the front sorts it by score too
+  });
+  fastify.get('/api/snow/ski', pre, async (req, reply) => {
+    const { date } = game.athens(Date.now());
+    if (!(await skiDays()).includes(date)) return reply.code(404).send({ error: 'Not found.' });
+    const [[r]] = await pool.query('SELECT stats FROM snow_game WHERE season = ? AND character_id = ?', [req.snow.season, req.snow.charId]);
+    return skiInfo(req.snow, game.parseStats(r?.stats), date);
+  });
+  // { action: 'start' } | { action: 'finish', run, m, gates, score, rodia, combo } (gates: how many of 2, 0, 2, 7)
+  fastify.post('/api/snow/ski', pre, async (req, reply) => {
+    const b = req.body || {};
+    if (!['start', 'finish'].includes(b.action)) return reply.code(400).send({ error: 'Unknown action.' });
+    const days = await skiDays(); // before withRow: never await the pool while holding its connection
+    const res = await withRow(req.snow, (s, now) => {
+      const fail = (code, error) => ({ fail: { code, error } });
+      if (b.action === 'start') {
+        if (!days.includes(game.athens(now).date)) return fail(404, 'Not found.');
+        const run = { id: crypto.randomBytes(6).toString('hex'), at: now };
+        s.stats.ski_run = run; // a run left halfway is simply replaced
+        return { reply: { run: run.id } };
+      }
+      const run = s.stats.ski_run;
+      if (!run || run.id !== b.run) return fail(409, 'Αυτή η κατάβαση τελείωσε. Πάμε άλλη μία.');
+      const j = ski.judge(b, now - run.at);
+      if (!j) return fail(400, 'Αυτή η κατάβαση δεν βγαίνει. Πάμε άλλη μία.');
+      delete s.stats.ski_run;
+      const day = game.athens(run.at).date; // a run that crosses midnight counts for the night it started
+      const k = ski.record(s.stats, day);
+      const paid = days.includes(day) && k.paid < ski.PAID_RUNS;
+      const rw = paid ? ski.reward(j, game.perSec(s)) : { minutes: 0, amount: 0 };
+      if (paid) k.paid += 1;
+      const records = ski.keep(k, j);
+      s.balance += rw.amount;
+      s.total += rw.amount;
+      s.log('ski', `${j.m}${j.beat ? ':beat' : ''}`, rw.amount);
+      return { reply: { result: { m: j.m, gates: j.gates, all_gates: j.allGates, beat: j.beat, score: j.score, rodia: j.rodia, combo: j.combo, records, paid, minutes: rw.minutes, amount: rw.amount } } };
+    });
+    if (!res.fail && b.action === 'finish') skiBoard = null;
+    return send(reply, req.snow, res, res.fail ? {} : { ...res.out.reply, ski_info: await skiInfo(req.snow, res.s.stats, game.athens(res.now).date) });
+  });
 
   // ── Κάλαντα (services/snowCarols.js) ──
   // Redesigned 12-22 as a παρέα: a performance (snow_carol_groups) at a door, up to four
@@ -2366,7 +2430,7 @@ module.exports = async function (fastify, opts) {
   // The live news bar (services/snowFeed.js): fetched when the window opens and
   // once a minute while it stays open.
   fastify.get('/api/snow/feed', pre, async (req) => {
-    const [feed, g, days, cdays, mcfg] = await Promise.all([buildFeed(pool, req.snow), goalNow(), casinoDays(), carolDays(), marketCfg()]);
+    const [feed, g, days, cdays, sdays, mcfg] = await Promise.all([buildFeed(pool, req.snow), goalNow(), casinoDays(), carolDays(), skiDays(), marketCfg()]);
     if (mktTrading(mcfg, Date.now())) {
       // the market's own headlines among the others: companies only, never who traded
       const m = await readMarket(req.snow.season);
@@ -2380,6 +2444,10 @@ module.exports = async function (fastify, opts) {
     }
     if (cdays.includes(game.athens(Date.now()).date)) {
       feed.lines = ['Κάλαντα απόψε! Πάρε το τρίγωνο και χτύπα τις πόρτες των havens της Αθήνας. Όσο καλύτερα τα πεις, τόσο μεγαλύτερο το κέρασμα.', ...feed.lines];
+    }
+    if (sdays.includes(game.athens(Date.now()).date)) {
+      feed.lines = ['Καλή χρονιά! Ο ήλιος κατεβαίνει την Πάρνηθα πίσω από όποιον κάνει σκι. Ο τελευταίος πληρώνει τους καφέδες.',
+        'Μάρτυρες είδαν έναν Θηριάνθρωπο με γυαλιά ηλίου να κάνει σκι στην Πάρνηθα, με τα χέρια στις τσέπες. «Χαλαρά», δήλωσε.', ...feed.lines];
     }
     if (casinoOpenOn(days, Date.now())) {
       // first in the news bar while Mike's Casino is open (only these lines say it exists)
