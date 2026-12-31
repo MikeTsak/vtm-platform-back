@@ -5,17 +5,15 @@
  * Direct FTP deployment to Plesk server:
  *   1. Connects to FTPS and cross-references local package.json dependencies against remote
  *      If new packages were installed locally, blocks deploy with instructions to install on server
- *   2. Bumps semantic version in package.json (counted from the last Git tag)
- *   3. Generates the latest OpenAPI spec (swagger autogen) with new version, commits both files
- *      and writes version.json (not in Git) with that commit, for /api/health and the status page
+ *   2. Takes the next version number after the last Git tag
+ *   3. Generates the latest OpenAPI spec (swagger autogen) and writes version.json (not in Git)
+ *      with the number and the last commit, for /api/health and the status page
  *   4. Scans files respecting .gitignore and safety exclusions (.env, node_modules, etc.)
  *   5. Uploads changed/new files to the server via FTPS (basic-ftp)
  *   6. Restarts Phusion Passenger (touching tmp/restart.txt over FTP)
  *   7. Verifies the production API health endpoint responds with database connected and target version live
- *   8. Tags the commit (v1.0.382), so every live version has its code in Git.
- *      `git push` sends the tag too. A deploy that fails leaves no tag and the next try reuses its number.
- *
- * Stops at once if anything is uncommitted: what goes live must be in Git.
+ *   8. Tags the last commit (v1.3.1); `git push` sends the tag. A deploy that fails leaves no
+ *      tag and the next try reuses its number. It never commits.
  *
  * Usage:
  *   npm run deploy            Upload changed files, bump patch version, restart server, verify health
@@ -32,9 +30,8 @@
  *   --restart-only         Only restart the server and verify health
  *   --no-restart           Upload files but skip triggering server restart
  *   --no-swagger           Skip running swagger autogen before deployment
- *   --no-bump              Skip auto-incrementing version in package.json
+ *   --no-bump              Keep the version number of the last deploy
  *   --bump <type>          Bump type: patch (default), minor, or major
- *   --allow-dirty          Deploy with uncommitted changes (emergencies; the version is not tagged)
  *   --skip-deps-check      Bypass remote package.json dependency cross-reference check
  *   --verbose, -v          Enable detailed FTP command and response logging
  */
@@ -49,7 +46,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import ignore from 'ignore';
-import { uncommitted, nextVersion, headCommit, commitRelease, tagRelease } from './release.mjs';
+import { lastTag, nextVersion, headCommit, tagRelease } from './release.mjs';
 
 const execFileP = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -106,7 +103,6 @@ const BACKUP_ONLY = has('--backup-only');
 const NO_BACKUP = has('--no-backup', '--skip-backup');
 const FULL_BACKUP = has('--full-backup');
 const VERBOSE = has('--verbose', '-v');
-const ALLOW_DIRTY = has('--allow-dirty');
 
 const bumpIndex = argv.findIndex((x) => x === '--bump');
 const BUMP_TYPE =
@@ -181,25 +177,16 @@ try {
   die(`Could not read package.json: ${err.message}`);
 }
 
-const currentVersion = pkgData.version || '1.0.0';
 const localDependencies = pkgData.dependencies || {};
 
-/* ------------------------------------------- what goes live must be in Git --- */
-// Written and committed by this script.
-const RELEASE_FILES = ['package.json', 'swagger_output.json'];
-const dirty = BACKUP_ONLY ? [] : uncommitted(ROOT, RELEASE_FILES);
-if (dirty.length) {
-  const list = [...dirty.slice(0, 15), ...(dirty.length > 15 ? [`and ${dirty.length - 15} more`] : [])];
-  if (DRY_RUN || ALLOW_DIRTY) printWarning(`${dirty.length} uncommitted files${ALLOW_DIRTY ? ': this version will not be tagged' : ''}`, list);
-  else die(`${dirty.length} uncommitted files. Commit them first, then deploy.`, [...list, '', 'Emergency only: npm run deploy -- --allow-dirty']);
-}
-let bumpedVersion = currentVersion;
-if (!NO_BUMP) {
-  try {
-    bumpedVersion = nextVersion(ROOT, currentVersion, BUMP_TYPE);
-  } catch (err) {
-    die(err.message);
-  }
+/* --------------------------------------------------------------- version --- */
+let currentVersion, targetVersion, commit;
+try {
+  currentVersion = (lastTag(ROOT) || pkgData.version || '1.0.0').replace(/^v/, '');
+  targetVersion = NO_BUMP ? currentVersion : nextVersion(ROOT, pkgData.version, BUMP_TYPE);
+  commit = headCommit(ROOT);
+} catch (err) {
+  die(`could not work out the version: ${String(err.stderr || err.message).trim()}`);
 }
 
 /* ------------------------------------------------------------- ftp client -- */
@@ -519,19 +506,9 @@ if (!NO_BACKUP && !DRY_RUN) {
   console.log(`  dry run: would execute database backup on production (${FULL_BACKUP ? 'FULL' : 'game data'})`);
 }
 
-/* -------------------------------------------------- auto-version bump --- */
-let targetVersion = currentVersion;
-
-if (!NO_BUMP && !DRY_RUN) {
-  targetVersion = bumpedVersion;
-  pkgData.version = targetVersion;
-  fs.writeFileSync(PKG_FILE, JSON.stringify(pkgData, null, 2) + '\n');
-
-  console.log(`  version: ${c.dim(currentVersion)} updated to ${c.boldCyan(targetVersion)}`);
-} else if (DRY_RUN && !NO_BUMP) {
-  console.log(`  dry run: version would update from ${c.dim(currentVersion)} to ${c.boldCyan(bumpedVersion)}`);
-} else {
-  console.log(`  version: ${c.boldCyan(currentVersion)} (auto bump skipped)`);
+console.log(`  version: ${c.dim(currentVersion)} to ${c.boldCyan(`${targetVersion} (${commit})`)}`);
+if (!DRY_RUN) {
+  fs.writeFileSync(path.join(ROOT, 'version.json'), JSON.stringify({ version: targetVersion, commit, deployed_at: nowIso() }, null, 2) + '\n');
 }
 
 /* ----------------------------------------------------- swagger generator --- */
@@ -543,19 +520,6 @@ if (!NO_SWAGGER && !DRY_RUN) {
   } catch (err) {
     console.log(c.yellow(`skipped (warning: ${err.message})`));
   }
-}
-
-/* ------------------------------------------------- commit the version --- */
-// Before the upload, so the server can say which commit it runs ("+" = with uncommitted changes).
-let commit = '';
-if (!DRY_RUN) {
-  try {
-    if (!dirty.length) commitRelease(ROOT, targetVersion, RELEASE_FILES);
-    commit = headCommit(ROOT) + (dirty.length ? '+' : '');
-  } catch (err) {
-    die(`could not commit the new version: ${String(err.stderr || err.message).trim()}`);
-  }
-  fs.writeFileSync(path.join(ROOT, 'version.json'), JSON.stringify({ version: targetVersion, commit, deployed_at: nowIso() }, null, 2) + '\n');
 }
 
 /* --------------------------------------------------------- scan files --- */
@@ -647,7 +611,7 @@ async function fileHash(filePath) {
 
 console.log(
   `\n  ${DRY_RUN ? c.boldYellow('DRY RUN: ') : ''}deploying backend files\n` +
-    `  version: ${c.boldCyan(targetVersion)}${commit ? ` (${commit})` : ''}\n` +
+    `  version: ${c.boldCyan(`${targetVersion} (${commit})`)}\n` +
     `  source:  ${c.dim(ROOT)}\n` +
     `  target:  ${c.cyan(`${USER}@${HOST}:${PORT}${REMOTE_ROOT || '/'}`)} (${SECURE === true ? 'FTPS' : SECURE === 'implicit' ? 'FTPS implicit' : 'plain FTP'})\n` +
     `  api:     ${c.cyan(API)}\n`,
@@ -816,15 +780,13 @@ if (DRY_RUN || NO_RESTART) {
 
 await runRestartFlow(targetVersion);
 
-/* ------------------------------------------------------- record in Git --- */
+/* --------------------------------------------------------------- Git tag --- */
 // The deploy is already live here, so a Git problem is a warning, not a failure.
-if (!dirty.length) {
-  try {
-    const { tag, isNew, changes } = tagRelease(ROOT, targetVersion, commit);
-    if (isNew) console.log(`  tagged ${c.boldGreen(tag)}, ${changes.length} changes. Send it to GitHub with: ${c.boldCyan('git push')}\n`);
-  } catch (err) {
-    printWarning(`v${targetVersion} is live, but tagging it in Git failed`, [String(err.stderr || err.message).trim()]);
-  }
+try {
+  const { tag, isNew } = tagRelease(ROOT, targetVersion, commit);
+  if (isNew) console.log(`  tagged ${c.boldGreen(tag)} on ${commit}. Send it to GitHub with: ${c.boldCyan('git push')}\n`);
+} catch (err) {
+  printWarning(`v${targetVersion} is live, but tagging it in Git failed`, [String(err.stderr || err.message).trim()]);
 }
 
 /* ------------------------------------------------------------- helpers --- */

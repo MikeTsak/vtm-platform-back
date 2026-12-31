@@ -24,39 +24,33 @@ it('starts from package.json while there is no tag', () => {
 });
 
 it('counts from the last tag, so a failed deploy does not use up a number', () => {
-  expect(r.tagRelease(dir, '1.0.10')).toMatchObject({ tag: 'v1.0.10', isNew: true, changes: ['first'] });
-  // package.json already says 1.0.11: that deploy never finished.
-  expect(r.nextVersion(dir, '1.0.11')).toBe('1.0.11');
-  expect(r.nextVersion(dir, '1.0.11', 'minor')).toBe('1.1.0');
-  expect(r.nextVersion(dir, '1.0.11', 'major')).toBe('2.0.0');
+  expect(r.tagRelease(dir, '1.0.9')).toEqual({ tag: 'v1.0.9', isNew: true });
+  expect(r.nextVersion(dir, '1.0.0')).toBe('1.0.10');
+  expect(r.nextVersion(dir, '1.0.0')).toBe('1.0.10');
+  expect(r.nextVersion(dir, '1.0.0', 'minor')).toBe('1.1.0');
+  expect(r.nextVersion(dir, '1.0.0', 'major')).toBe('2.0.0');
   // A higher number set by hand wins.
   expect(r.nextVersion(dir, '1.3.0')).toBe('1.3.0');
-  expect(r.nextVersion(dir, '1.0.9')).toBe('1.0.11');
-  expect(() => r.nextVersion(dir, '1.0.11', 'minr')).toThrow(/minr/);
+  expect(() => r.nextVersion(dir, '1.0.0', 'minr')).toThrow(/minr/);
 });
 
-it('lists uncommitted and new files, but not the ones the deploy writes', () => {
-  write('package.json', 'bumped');
-  write('νέο αρχείο.js', 'x');
-  expect(r.uncommitted(dir)).toHaveLength(2);
-  expect(r.uncommitted(dir, ['package.json'])).toHaveLength(1);
-  fs.rmSync(path.join(dir, 'νέο αρχείο.js'));
-});
-
-it('commits only the release files, and tags with the changes since the last one', () => {
-  git('checkout', '--', '.');
+it('tags the last commit with the changes since the last tag', () => {
   commit('a.js', 'fix: a');
   commit('b.js', 'feat: b');
-  write('package.json', '1.0.11');
-  write('other.js', 'not mine');
-  r.commitRelease(dir, '1.0.11', ['package.json']);
-  expect(r.uncommitted(dir)).toEqual(['other.js']);
-  r.commitRelease(dir, '1.0.11', ['package.json']); // a retry: nothing left to commit
-  expect(git('log', '-1', '--format=%s')).toBe('chore: release v1.0.11');
-  expect(git('rev-parse', 'HEAD').startsWith(r.headCommit(dir))).toBe(true);
+  expect(r.tagRelease(dir, '1.0.10', r.headCommit(dir)).isNew).toBe(true);
+  expect(git('tag', '-l', '--format=%(contents:body)', 'v1.0.10')).toBe('- feat: b\n- fix: a');
+  expect(r.tagRelease(dir, '1.0.10').isNew).toBe(false);
+});
 
-  expect(r.tagRelease(dir, '1.0.11').changes).toEqual(['feat: b', 'fix: a']);
-  expect(git('tag', '-l', '--format=%(contents:body)', 'v1.0.11')).toBe('- feat: b\n- fix: a');
-  expect(r.tagRelease(dir, '1.0.11').isNew).toBe(false);
-  expect(r.lastTag(dir)).toBe('v1.0.11');
+it('deploys again without a new commit: next number, same commit, nothing committed', () => {
+  const head = git('rev-parse', 'HEAD');
+  write('a.js', 'not committed');
+  expect(r.lastTag(dir)).toBe('v1.0.10'); // not v1.0.9, which sorts after it as text
+  expect(r.nextVersion(dir, '1.0.0')).toBe('1.0.11');
+  r.tagRelease(dir, '1.0.11', r.headCommit(dir));
+  expect(r.lastTag(dir)).toBe('v1.0.11'); // two tags on one commit: the higher one
+  expect(r.nextVersion(dir, '1.0.0')).toBe('1.0.12');
+  expect(git('rev-parse', 'HEAD')).toBe(head);
+  expect(git('rev-parse', 'v1.0.11^{commit}')).toBe(head);
+  expect(git('status', '--porcelain')).toBe('M a.js');
 });

@@ -31,6 +31,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { lastTag } from './release.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -268,7 +269,7 @@ async function printReport(info) {
   const localOnly = localFiles.filter((n) => !serverFiles.includes(n));
   const serverOnly = serverFiles.filter((n) => !localFiles.includes(n));
   const orphanRows = info.appliedCount - applied.length;
-  const [prod, local] = [await prodVersion(), JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version];
+  const [prod, local] = [await prodVersion(), (lastTag(ROOT) || '?').replace(/^v/, '')];
 
   const ok = (s) => c.green(s);
   const warn = (s) => c.boldYellow(s);

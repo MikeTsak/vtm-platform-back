@@ -1,26 +1,17 @@
 /**
- * Release bookkeeping for scripts/deploy.mjs: what is uncommitted, the next
- * version number, and the Git tag for what went live.
+ * Versions for scripts/deploy.mjs. A version is a Git tag (v1.3.1) on the last
+ * commit: nothing here commits, or changes a file that is in Git.
  * The same file is in back/scripts and front/scripts (two repos); change both.
  */
 import { execFileSync } from 'node:child_process';
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trimEnd();
 
-/** Uncommitted files (new ones too), except the ones the deploy itself writes. */
-export function uncommitted(cwd, generated = []) {
-  return git(cwd, '-c', 'core.quotePath=false', 'status', '--porcelain', '-uall').split('\n').filter(Boolean)
-    .map((line) => line.slice(3)).filter((file) => !generated.includes(file));
-}
+/** The last commit, as "abc1234". */
+export const headCommit = (cwd) => git(cwd, 'rev-parse', '--short', 'HEAD');
 
-/** The newest version tag in this branch's history ("v1.0.381"), or null. */
-export function lastTag(cwd) {
-  try {
-    return git(cwd, 'describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*');
-  } catch {
-    return null;
-  }
-}
+/** The highest version tag in this branch's history ("v1.3.0"), or null. */
+export const lastTag = (cwd) => git(cwd, 'tag', '--merged', 'HEAD', '--sort=-v:refname', '--list', 'v[0-9]*').split('\n')[0] || null;
 
 /**
  * Counted from the last tag: a deploy that failed left no tag, so trying again
@@ -35,22 +26,12 @@ export function nextVersion(cwd, current, type = 'patch') {
   return next.localeCompare(current || next, 'en', { numeric: true }) < 0 ? current : next;
 }
 
-/** The commit that is checked out, as "abc1234". */
-export const headCommit = (cwd) => git(cwd, 'rev-parse', '--short', 'HEAD');
-
-/** Commits just these files, if they changed. */
-export function commitRelease(cwd, version, files) {
-  if (!git(cwd, 'status', '--porcelain', '--', ...files)) return;
-  git(cwd, 'commit', '-m', `chore: release v${version}`, '--', ...files);
-}
-
-/** Tags what went live, with the list of changes since the tag before. */
+/** Tags what went live, with the messages of the commits since the tag before. */
 export function tagRelease(cwd, version, commit = 'HEAD') {
   const tag = `v${version}`;
-  if (git(cwd, 'tag', '--list', tag)) return { tag, isNew: false, changes: [] };
+  if (git(cwd, 'tag', '--list', tag)) return { tag, isNew: false };
   const prev = lastTag(cwd);
-  const changes = git(cwd, 'log', '--no-merges', '--format=%s', prev ? `${prev}..${commit}` : commit)
-    .split('\n').filter((s) => s && !/^chore: (release|bump version)/.test(s));
-  git(cwd, 'tag', '-a', tag, commit, '-m', tag, '-m', changes.map((s) => `- ${s}`).join('\n') || 'No code changes.');
-  return { tag, isNew: true, changes };
+  const changes = git(cwd, 'log', '--no-merges', '--format=- %s', prev ? `${prev}..${commit}` : commit);
+  git(cwd, 'tag', '-a', tag, commit, '-m', tag, '-m', changes || 'No new commits.');
+  return { tag, isNew: true };
 }

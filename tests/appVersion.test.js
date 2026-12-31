@@ -3,7 +3,6 @@
 const { setupTestDatabase, teardownTestDatabase } = require('./setup/testDb');
 const fastify = require('fastify');
 const appVersion = require('../utils/appVersion');
-const { version } = require('../package.json');
 
 let app;
 beforeAll(async () => {
@@ -20,7 +19,8 @@ afterAll(async () => {
 
 it('health keeps the plain number (the deploy script compares it) and adds the commit', async () => {
   const body = (await app.inject({ url: '/api/health' })).json();
-  expect(body).toMatchObject({ ok: true, version, commit: appVersion.commit });
+  expect(body.version).toMatch(/^\d+\.\d+\.\d+$/);
+  expect(body).toMatchObject({ ok: true, version: appVersion.version, commit: appVersion.commit });
 });
 
 it('the status page shows both', async () => {
