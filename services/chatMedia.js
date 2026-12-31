@@ -12,20 +12,19 @@ const pool = require('../db');
 const { imageClient } = require('./media');
 const { isAdmin } = require('./guards');
 
-// A chat_media row is visible to whoever uploaded it, or to a participant of a
+// A chat_media row is visible to whoever uploaded it until it is sent, then to a participant of a
 // message (DM / group / NPC, or a sent Surface Web email: its thread's player)
 // that has it as its attachment_id, never to anyone who merely guesses its
 // numeric id. Admins see everything (moderation; they also write the emails'
 // identity side). The send routes check it too (services/chatForward.js,
 // routes/emails.js): attaching an id makes the attachment visible to that chat,
-// so nobody may attach one they can't see.
+// so nobody may attach one they can't see. Once its message is deleted, it is
+// served to no player again, its uploader included (admins keep it, migration 0112).
 async function canAccessChatMedia(mediaId, user) {
   if (!mediaId || !user) return false;
   if (isAdmin(user)) return true;
   const [rows] = await pool.query(
-    `SELECT 1 FROM chat_media WHERE id = ? AND uploader_id = ?
-     UNION
-     SELECT 1 FROM chat_messages WHERE attachment_id = ? AND (sender_id = ? OR recipient_id = ?)
+    `SELECT 1 FROM chat_messages WHERE attachment_id = ? AND (sender_id = ? OR recipient_id = ?)
      UNION
      SELECT 1 FROM npc_messages WHERE attachment_id = ? AND user_id = ?
      UNION
@@ -36,9 +35,16 @@ async function canAccessChatMedia(mediaId, user) {
      SELECT 1 FROM email_messages em JOIN email_threads t ON t.id = em.thread_id
      WHERE em.attachment_id = ? AND em.status = 'sent' AND t.user_id = ?
      LIMIT 1`,
-    [mediaId, user.id, mediaId, user.id, user.id, mediaId, user.id, user.id, mediaId, mediaId, user.id]
+    [mediaId, user.id, user.id, mediaId, user.id, user.id, mediaId, mediaId, user.id]
   );
-  return rows.length > 0;
+  if (rows.length) return true;
+  const [unsent] = await pool.query(
+    `SELECT 1 FROM chat_media WHERE id = ? AND uploader_id = ?
+       ${['chat_messages', 'chat_group_messages', 'npc_messages', 'email_messages'].map((t) =>
+    `AND NOT EXISTS (SELECT 1 FROM ${t} FOR SYSTEM_TIME ALL AS s WHERE s.attachment_id = chat_media.id)`).join('\n       ')}`,
+    [mediaId, user.id]
+  );
+  return unsent.length > 0;
 }
 
 const EXT = { jpeg: 'jpg', 'svg+xml': 'svg' };

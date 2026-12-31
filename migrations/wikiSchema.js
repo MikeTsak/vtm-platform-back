@@ -691,6 +691,19 @@ Once known for their wisdom and healing arts, the clan barely exists these night
   log.ok('Wiki Clan articles seeded successfully');
 }
 
+// What people delete or rewrite here stays in the database as row history, like
+// the main one's (migrations/list/0112_keep_deleted.js). Articles have their own
+// wiki_article_versions.
+const KEEP_HISTORY = ['wiki_journal_entries', 'wiki_timeline_events', 'wiki_admin_notes', 'wiki_elysium_board_members'];
+
+async function keepHistory(conn) {
+  const [rows] = await conn.query(
+    `SELECT TABLE_NAME AS n FROM information_schema.TABLES
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME IN (?)`, [KEEP_HISTORY]
+  );
+  for (const { n } of rows) await conn.query(`ALTER TABLE \`${n}\` ADD SYSTEM VERSIONING`);
+}
+
 async function initWikiDatabase() {
   if (!wikiPool) return;
   let conn;
@@ -703,6 +716,7 @@ async function initWikiDatabase() {
     await conn.query('SET FOREIGN_KEY_CHECKS = 1');
     log.ok('Wiki Database schema verified (all 14 tables ready).');
 
+    await keepHistory(conn);
     await seedClanArticles(conn);
   } catch (err) {
     log.err('Failed to verify Wiki Database schema', { error: err.message });

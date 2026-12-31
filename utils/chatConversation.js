@@ -22,12 +22,13 @@ async function loadConvSettings(pool, key) {
 //   ?from=<id>&before=.. everything from that message up to `before`
 //                        (jumping to an old search result / quoted message)
 // No params keeps the old behaviour: the latest 500.
-async function historyWindow(pool, table, alias, query = {}) {
+// `everDeleted` (admin logs): the message a page starts from may be a deleted one.
+async function historyWindow(pool, table, alias, query = {}, { everDeleted = false } = {}) {
   const limit = query.from ? 2000 : Math.min(Math.max(Number(query.limit) || 500, 1), 500);
   let sql = '';
   const params = [];
   const position = async (id) => {
-    const [[row]] = await pool.query(`SELECT created_at, id FROM ${table} WHERE id=?`, [Number(id)]);
+    const [[row]] = await pool.query(`SELECT created_at, id FROM ${table}${everDeleted ? ' FOR SYSTEM_TIME ALL' : ''} WHERE id=? LIMIT 1`, [Number(id)]);
     return row;
   };
   if (query.before) {

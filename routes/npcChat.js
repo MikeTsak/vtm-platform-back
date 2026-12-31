@@ -4,6 +4,7 @@
 const { idempotencyCheck, idempotencySave } = require('../utils/idempotency');
 const { convKey, loadConvSettings, historyWindow, emojiSize, mutedUserIds } = require('../utils/chatConversation');
 const { messageInput } = require('../services/chatForward');
+const { ever, newest, isDeleted, deletedAt, addVersions } = require('../services/chatHistory');
 
 module.exports = async function (fastify, opts) {
   const { pool, log, authRequired, requireAdmin, requireCourt, sendPushNotification } = opts;
@@ -21,8 +22,10 @@ module.exports = async function (fastify, opts) {
     return rows.length ? id : null;
   }
 
+  // ?deleted=1 (the admin chat logs): threads whose every message was deleted too.
   fastify.get('/api/admin/chat/npc-conversations/:npcId', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
     const npcId = Number(req.params.npcId);
+    const all = req.query.deleted === '1';
     try {
       const [rows] = await pool.query(`
       SELECT 
@@ -31,11 +34,11 @@ module.exports = async function (fastify, opts) {
         c.name AS char_name,
         MAX(CASE WHEN m.status != 'queued' THEN m.created_at END) AS last_message_at,
         MAX(CASE WHEN m.from_side = 'user' THEN m.created_at END) AS last_incoming_at,
-        COUNT(CASE WHEN m.from_side = 'user' AND m.read_at IS NULL THEN 1 END) as unread_count
-      FROM npc_messages m
+        COUNT(CASE WHEN m.from_side = 'user' AND m.read_at IS NULL${all ? ` AND NOT ${isDeleted('m')}` : ''} THEN 1 END) as unread_count
+      FROM ${all ? ever('npc_messages', 'm') : 'npc_messages m'}
       JOIN users u ON m.user_id = u.id
       LEFT JOIN characters c ON c.user_id = u.id -- FIXED: Changed from u.character_id = c.id
-      WHERE m.npc_id = ?
+      WHERE m.npc_id = ?${all ? ` AND ${newest('npc_messages', 'm')}` : ''}
         AND (c.id IS NULL OR ((JSON_EXTRACT(c.sheet, '$.is_active') = true OR JSON_UNQUOTE(JSON_EXTRACT(c.sheet, '$.is_active')) = 'true') AND c.is_deceased = 0 AND c.is_left = 0 AND c.is_missing = 0))
       GROUP BY u.id, u.display_name, c.name
       -- MariaDB rejects aggregate aliases inside an ORDER BY expression
@@ -299,25 +302,26 @@ module.exports = async function (fastify, opts) {
       reply.status(500).send({ error: 'Failed' });
     }
   });
-  // --- Admin: reply as NPC to a specific player ---
+
+  // The admin chat logs' view of a thread: deleted messages and earlier texts included.
   fastify.get('/api/admin/chat/npc/history', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
     try {
       const npcId = Number(req.query.npc_id);
       const userId = Number(req.query.user_id);
       if (!npcId || !userId) return reply.status(400).send({ error: 'npc_id and user_id are required' });
 
-      const w = await historyWindow(pool, 'npc_messages', 'm', req.query);
+      const w = await historyWindow(pool, 'npc_messages', 'm', req.query, { everDeleted: true });
       const [rows] = await pool.query(
         `SELECT * FROM (
-        SELECT m.id, m.npc_id, m.user_id, m.from_side, m.body, m.created_at, m.attachment_id, m.status, m.edited, m.read_at
-        FROM npc_messages m
-        WHERE m.npc_id=? AND m.user_id=?${w.sql}
+        SELECT m.id, m.npc_id, m.user_id, m.from_side, m.body, m.created_at, m.attachment_id, m.status, m.edited, m.read_at, ${deletedAt('m')}
+        FROM ${ever('npc_messages', 'm')}
+        WHERE m.npc_id=? AND m.user_id=? AND ${newest('npc_messages', 'm')}${w.sql}
         ${w.order}
         ) sub ORDER BY created_at ASC, id ASC`,
         [npcId, userId, ...w.params]
       );
 
-      reply.send({ messages: rows, has_more: w.hasMore(rows) });
+      reply.send({ messages: await addVersions(pool, 'npc_messages', rows), has_more: w.hasMore(rows) });
     } catch (e) {
       log.err('Admin: NPC history failed', { message: e.message });
       reply.status(500).send({ error: 'Failed to get history' });

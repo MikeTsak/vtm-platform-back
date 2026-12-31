@@ -300,6 +300,11 @@ gunzip -c backups/vtm-20261030-033000.sql.gz | mysql -u USER -p vtm
 
 `--no-media` skips the `premonition_media` and `news_media` image BLOBs. Those make up nearly all of the database's size, while the chronicle data itself is a few MB. A partial dump is never disguised as a full one: the filename carries `-nomedia`, the header says `PARTIAL BACKUP`, and each skipped table is marked in place.
 
+Dumps store TIMESTAMPs in UTC and say so in the header (`-- timestamps: UTC`). Check with `gunzip -c <file> | head -20`. Dumps without that line hold TIMESTAMPs in Athens time (DATETIMEs are right to the second, row history bounds exactly):
+
+- **With a `time_zone = '+00:00'` line** (from 2026-10-27): TIMESTAMPs restore 2 h (winter) or 3 h (summer) late. Don't fix this by editing that line: row history from the clock change of 2026-10-25 then makes the import fail.
+- **With neither line** (up to 2026-10-26): TIMESTAMPs restore right in a session on Athens time, and late in a UTC one. `npm run db:staging` always uses UTC.
+
 The nightly job runs `--no-media` at 03:30, prunes past `BACKUP_RETENTION_DAYS` (default 14), and alerts through ntfy on failure. **Take a full backup before anything risky**, and copy backups off the box if losing the box matters.
 
 ## Deployment

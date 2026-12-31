@@ -22,6 +22,8 @@ beforeAll(async () => {
   await truncateAll();
   // truncateAll leaves these, and this file counts every message there is.
   for (const t of ['npc_messages', 'chat_group_messages', 'chat_messages', 'erased_content']) await pool.query(`DELETE FROM ${t}`);
+  // Nor the deleted rows of an earlier run, which the logs show too.
+  for (const t of ['npc_messages', 'chat_group_messages', 'chat_messages']) await pool.query(`DELETE HISTORY FROM ${t}`);
   app = buildTestApp(pool);
   await app.ready();
   a = await registerUser(app);
@@ -112,4 +114,88 @@ it('searches DMs, NPC chats and groups, erased originals included', async () => 
   expect(await search('d_ 2')).toHaveLength(0);
   expect(await search('m')).toHaveLength(0);
   expect(await search('dm')).toHaveLength(25);
+});
+
+describe('deleted and edited messages (migration 0112)', () => {
+  const call = (who, method, url, payload) => app.inject({ method, url, payload, headers: { cookie: who.cookie } });
+  const threads = () => ({
+    chat_messages: { post: '/api/chat/messages', extra: { recipient_id: b.user.id }, log: `history/${a.user.id}/${b.user.id}?limit=50`, mine: `/api/chat/history/${b.user.id}` },
+    chat_group_messages: { post: `/api/chat/groups/${groupId}/messages`, log: `groups/${groupId}/history?limit=50`, mine: `/api/chat/groups/${groupId}/history` },
+  });
+  const history = async (table, id) => (await pool.query(`SELECT body FROM ${table} FOR SYSTEM_TIME ALL WHERE id = ? ORDER BY ROW_END`, [id]))[0].map(r => r.body);
+
+  beforeAll(() => pool.query('INSERT INTO chat_group_members (group_id, user_id) VALUES (?, ?), (?, ?)', [groupId, a.user.id, groupId, b.user.id]));
+
+  it('keeps every text of an edited, then deleted message: admins read it, players never do', async () => {
+    for (const [table, t] of Object.entries(threads())) {
+      const res = await call(a, 'POST', t.post, { body: 'the first text', ...t.extra });
+      expect(res.statusCode).toBeLessThan(300);
+      const [[{ id }]] = await pool.query(`SELECT MAX(id) AS id FROM ${table}`);
+      for (const body of ['the second text', 'the last text']) {
+        expect((await call(a, 'PUT', `/api/chat/messages/${id}`, { table, body })).statusCode).toBe(200);
+      }
+      // A pin changes the row, not the text.
+      await pool.query(`UPDATE ${table} SET is_pinned = 1 WHERE id = ?`, [id]);
+      const shown = async () => (await json(t.log)).messages.find(m => m.id === id);
+      expect(await shown()).toMatchObject({ body: 'the last text', deleted_at: null });
+      expect((await shown()).versions.map(v => v.body)).toEqual(['the first text', 'the second text']);
+
+      expect((await call(a, 'DELETE', `/api/chat/messages/${id}?table=${table}`)).statusCode).toBe(200);
+      const [live] = await pool.query(`SELECT id FROM ${table} WHERE id = ?`, [id]);
+      expect(live).toHaveLength(0);
+      expect(await shown()).toMatchObject({ body: 'the last text', deleted_at: expect.any(String) });
+      expect((await shown()).versions.map(v => v.body)).toEqual(['the first text', 'the second text']);
+      for (const who of [a, b]) {
+        const mine = await call(who, 'GET', who === a || table === 'chat_group_messages' ? t.mine : `/api/chat/history/${a.user.id}`);
+        expect(mine.statusCode).toBe(200);
+        expect(mine.body).not.toContain('the last text');
+        expect(mine.body).not.toContain('the first text');
+      }
+    }
+    const hits = await search('the last text');
+    expect(hits.map(h => h.mode).sort()).toEqual(['direct', 'group']);
+    expect(hits.every(h => h.deleted_at)).toBe(true);
+  });
+
+  it('reading a message keeps no copy of it', async () => {
+    const [[m]] = await pool.query("SELECT id FROM chat_messages WHERE body = 'dm 24'");
+    await pool.query('UPDATE chat_messages SET read_at = NOW(), delivered_at = NOW() WHERE id = ?', [m.id]);
+    expect(await history('chat_messages', m.id)).toEqual(['dm 24']);
+  });
+
+  it('pages past a deleted message', async () => {
+    const [[m]] = await pool.query("SELECT id FROM npc_messages WHERE body = 'npc 15'");
+    await pool.query('DELETE FROM npc_messages WHERE id = ?', [m.id]);
+    const url = `npc/history?npc_id=${npcId}&user_id=${a.user.id}&limit=10`;
+    const first = await json(url);
+    expect(first.messages[0]).toMatchObject({ id: m.id, deleted_at: expect.any(String) });
+    const older = await json(`${url}&before=${m.id}`);
+    expect(older.messages.map(x => x.body)).toEqual([...Array(10).keys()].map(i => `npc ${i + 5}`));
+  });
+
+  it('lists an NPC thread whose every message was deleted, for the logs only', async () => {
+    await pool.query("INSERT INTO npc_messages (npc_id, user_id, from_side, body) VALUES (?, ?, 'user', 'only one')", [npcId, c.user.id]);
+    await pool.query('DELETE FROM npc_messages WHERE npc_id = ? AND user_id = ?', [npcId, c.user.id]);
+    const users = async (q) => (await json(`npc-conversations/${npcId}${q}`)).conversations.map(c => [c.user_id, Number(c.unread_count)]);
+    expect((await users('')).map(([id]) => id)).not.toContain(c.user.id);
+    expect(await users('?deleted=1')).toContainEqual([c.user.id, 0]);
+  });
+
+  it('a deleted group is gone for its members and stays whole in the logs', async () => {
+    const before = await json(`groups/${groupId}/history`);
+    expect((await call(a, 'DELETE', `/api/chat/groups/${groupId}`)).statusCode).toBe(200);
+
+    expect((await call(a, 'GET', '/api/chat/groups')).body).not.toContain('Cabal');
+    const members = await call(a, 'GET', `/api/chat/groups/${groupId}/history`);
+    expect(members.body).not.toContain('group 3');
+
+    const { groups } = await json('groups');
+    const g = groups.filter(x => x.id === groupId);
+    expect(g).toHaveLength(1);
+    expect(g[0]).toMatchObject({ name: 'Cabal', member_count: 2, deleted_at: expect.any(String) });
+    const after = await json(`groups/${groupId}/history`);
+    expect(after.messages.map(m => m.body)).toEqual(before.messages.map(m => m.body));
+    expect(after.messages.every(m => m.deleted_at)).toBe(true);
+    expect((await search('group 24'))[0]).toMatchObject({ group_id: groupId, group_name: 'Cabal' });
+  });
 });

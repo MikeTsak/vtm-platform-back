@@ -13,6 +13,7 @@
  *
  * Refuses to run unless DB_HOST is local, so a misconfigured .env can't wipe prod.
  * Nightly prod backups are -nomedia: premonition_media/news_media come over empty.
+ * Dumps without a "-- timestamps: UTC" header line restore TIMESTAMPs 2-3 h late (warned about).
  */
 import { Client } from 'basic-ftp';
 import fs from 'node:fs';
@@ -43,17 +44,19 @@ if (!['127.0.0.1', 'localhost', '::1'].includes(DB_HOST)) {
   die(`DB_HOST is "${DB_HOST}" — this script only overwrites a local database.`);
 }
 
-// Gunzip the whole file and check the dump's last statement is there.
-async function isComplete(file) {
+// Gunzip the whole file and check the dump's last statement is there. Returns its header, or null if cut short.
+async function readHeader(file) {
+  let head = '';
   let tail = '';
   try {
     for await (const chunk of fs.createReadStream(file).pipe(zlib.createGunzip())) {
+      if (head.length < 2000) head += chunk.toString('latin1');
       tail = (tail + chunk.toString('latin1')).slice(-200);
     }
   } catch {
-    return false;
+    return null;
   }
-  return tail.trimEnd().endsWith(FOOTER);
+  return tail.trimEnd().endsWith(FOOTER) ? head.slice(0, 2000) : null;
 }
 
 // ---------------------------------------------------------------- download --
@@ -72,6 +75,7 @@ if (!remote.length) die(wanted ? `${wanted} not found in ${REMOTE_DIR}` : `no ba
 
 fs.mkdirSync(LOCAL_DIR, { recursive: true });
 let picked = null;
+let header = null;
 for (const f of remote.slice(0, 5)) {
   const local = path.join(LOCAL_DIR, f.name);
   if (fs.existsSync(local) && fs.statSync(local).size === f.size) {
@@ -85,7 +89,8 @@ for (const f of remote.slice(0, 5)) {
     console.log();
   }
   process.stdout.write('  verifying... ');
-  if (await isComplete(local)) { console.log('ok'); picked = local; break; }
+  header = await readHeader(local);
+  if (header) { console.log('ok'); picked = local; break; }
   console.log('INCOMPLETE dump, trying the previous one');
   fs.unlinkSync(local);
 }
@@ -141,4 +146,9 @@ const [[{ n }]] = await verify.query('SELECT COUNT(*) AS n FROM information_sche
 const [[{ users }]] = await verify.query('SELECT COUNT(*) AS users FROM users');
 await verify.end();
 console.log(`\n  ✔ ${DB_NAME} now mirrors ${path.basename(picked)}: ${n} tables, ${users} users (${((Date.now() - started) / 1000).toFixed(0)}s)`);
+if (!/^-- timestamps: UTC$/m.test(header)) {
+  // Not fixable by importing in Athens time: row history from the repeated autumn hour becomes
+  // ambiguous there and MariaDB rejects the import (tried with vtm-20261231-201354).
+  console.warn('    WARNING, old-format dump: TIMESTAMP columns are 2 h (winter) or 3 h (summer) late. DATETIMEs and row history are right.');
+}
 console.log('    Local-only migrations apply on the next dev server start (npm run dev).');

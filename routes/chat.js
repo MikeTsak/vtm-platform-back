@@ -12,6 +12,7 @@ const { uploadChatImage, storedUrl, canAccessChatMedia } = require('../services/
 const { messageInput } = require('../services/chatForward');
 const { callGeminiGenerate } = require('../services/ruleMasterService');
 const { erasedInPlayAccount } = require('../services/userErasure');
+const { ever, newest, isDeleted, deletedAt, addVersions } = require('../services/chatHistory');
 
 // A retired character's archive account (migration 0075): out of play, its
 // thread history only. Not the one a GDPR-erased player had in play: chat keeps
@@ -602,7 +603,8 @@ module.exports = async function (fastify, opts) {
       if (!g.length) return reply.status(404).send({ error: 'Group not found' });
       if (!isOwnerOrAdmin(req.user, g[0].created_by)) return reply.status(403).send({ error: 'Only the creator can delete this group' });
 
-      // ON DELETE CASCADE will automatically wipe the chat_group_members and chat_group_messages
+      // ON DELETE CASCADE takes its members and messages along. Gone for everyone in it;
+      // row history (migration 0112) keeps it all for the admin chat logs.
       await pool.query('DELETE FROM chat_groups WHERE id=?', [groupId]);
       reply.send({ ok: true });
     } catch (e) {
@@ -767,26 +769,28 @@ module.exports = async function (fastify, opts) {
     }
   });
 
-  // Admin: List all groups
+  // Admin: List all groups, deleted ones (last) included
   fastify.get('/api/admin/chat/groups', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
     try {
       const [groups] = await pool.query(`
       SELECT g.*, u.display_name as creator_name,
              COALESCE(m.member_count, 0) as member_count,
-             msg.last_active
-      FROM chat_groups g
+             msg.last_active, ${deletedAt('g')}
+      FROM ${ever('chat_groups', 'g')}
       LEFT JOIN users u ON g.created_by = u.id
       LEFT JOIN (
-        SELECT group_id, COUNT(*) as member_count
-        FROM chat_group_members
-        GROUP BY group_id
-      ) m ON m.group_id = g.id
+        -- A deleted group's members left with it: the same ROW_END.
+        SELECT group_id, ROW_END AS until, COUNT(*) as member_count
+        FROM chat_group_members FOR SYSTEM_TIME ALL
+        GROUP BY group_id, ROW_END
+      ) m ON m.group_id = g.id AND m.until = g.ROW_END
       LEFT JOIN (
         SELECT group_id, MAX(created_at) as last_active
-        FROM chat_group_messages
+        FROM chat_group_messages FOR SYSTEM_TIME ALL
         GROUP BY group_id
       ) msg ON msg.group_id = g.id
-      ORDER BY last_active DESC
+      WHERE ${newest('chat_groups', 'g')}
+      ORDER BY deleted_at IS NOT NULL, last_active DESC
     `);
       reply.send({ groups });
     } catch (e) {
@@ -809,27 +813,28 @@ module.exports = async function (fastify, opts) {
     }
   });
 
-  // Admin: Get group history
+  // Admin: Get group history, deleted messages and earlier texts included
   fastify.get('/api/admin/chat/groups/:id/history', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
     try {
       const groupId = Number(req.params.id);
-      const w = await historyWindow(pool, 'chat_group_messages', 'm', req.query);
+      const w = await historyWindow(pool, 'chat_group_messages', 'm', req.query, { everDeleted: true });
       const [messages] = await pool.query(`
       SELECT * FROM (
       SELECT m.id, m.sender_id, COALESCE(CONVERT(ec.original USING utf8mb4), m.body) AS body, m.created_at,
-            m.attachment_id, m.edited,
+            m.attachment_id, m.edited, ${deletedAt('m')},
             u.display_name, c.name as char_name, c.clan
-      FROM chat_group_messages m
+      FROM ${ever('chat_group_messages', 'm')}
       LEFT JOIN users u ON m.sender_id = u.id
       LEFT JOIN characters c ON c.user_id = u.id OR c.id = u.archived_character_id
       ${erasedBody('chat_group_messages', 'm')}
-      WHERE m.group_id = ?${w.sql}
+      WHERE m.group_id = ? AND ${newest('chat_group_messages', 'm')}${w.sql}
       ${w.order}
       ) sub ORDER BY created_at ASC, id ASC
     `, [groupId, ...w.params]);
 
-      reply.send({ messages, has_more: w.hasMore(messages) });
+      reply.send({ messages: await addVersions(pool, 'chat_group_messages', messages), has_more: w.hasMore(messages) });
     } catch (e) {
+      log.err('Admin group history failed', { message: e.message });
       reply.status(500).send({ error: 'Failed' });
     }
   });
@@ -1278,6 +1283,14 @@ module.exports = async function (fastify, opts) {
     }
   });
 
+  // Reactions are served only with a message the player can still open: never a
+  // deleted one's, nor another conversation's.
+  const REACTION_VISIBLE = {
+    chat_messages: 'SELECT 1 FROM chat_messages m WHERE m.id = r.message_id AND ? IN (m.sender_id, m.recipient_id)',
+    chat_group_messages: 'SELECT 1 FROM chat_group_messages m JOIN chat_group_members mem ON mem.group_id = m.group_id AND mem.user_id = ? WHERE m.id = r.message_id',
+    npc_messages: "SELECT 1 FROM npc_messages m WHERE m.id = r.message_id AND m.user_id = ? AND m.status <> 'queued'",
+  };
+
   fastify.post('/api/chat/messages/reactions/batch', { preHandler: [authRequired] }, async (req, reply) => {
     try {
       const { table, ids } = req.body || {};
@@ -1290,6 +1303,7 @@ module.exports = async function (fastify, opts) {
       if (cleanIds.length === 0) {
         return reply.send({ reactions: {} });
       }
+      const seesAll = checkIsAdmin(req.user);
 
       const [rows] = await pool.query(
         `SELECT r.message_id, r.emoji, r.user_id,
@@ -1310,9 +1324,9 @@ module.exports = async function (fastify, opts) {
          LEFT JOIN characters c ON c.user_id = u.id
          LEFT JOIN npc_messages nm ON (r.message_table = 'npc_messages' AND nm.id = r.message_id)
          LEFT JOIN npcs n ON n.id = nm.npc_id
-         WHERE r.message_table = ? AND r.message_id IN (?)
+         WHERE r.message_table = ? AND r.message_id IN (?)${seesAll ? '' : ` AND EXISTS (${REACTION_VISIBLE[table]})`}
          ORDER BY r.id ASC`,
-        [table, cleanIds]
+        seesAll ? [table, cleanIds] : [table, cleanIds, req.user.id]
       );
 
       const map = {};
@@ -1643,7 +1657,8 @@ module.exports = async function (fastify, opts) {
   // DUP:   }
   // DUP: });
 
-  /* --- Edit & Delete Messages (4-Hour Window) --- */
+  /* --- Edit & Delete Messages (4-Hour Window) ---
+     The database keeps what was deleted or replaced (migration 0112). */
 
   // Has the other side of this conversation sent anything since `msg` was
   // sent? If so, it's already been "answered" and can no longer be edited —
@@ -2000,7 +2015,8 @@ module.exports = async function (fastify, opts) {
     }
   });
 
-  // --- Admin chat logs: a list of conversations, then one thread at a time in pages ---
+  // --- Admin chat logs: a list of conversations, then one thread at a time in pages.
+  // Deleted messages and groups, and what an edit replaced, show here only (services/chatHistory.js) ---
 
   // Every DM conversation with its latest message and unread count, newest first,
   // and how many player messages each NPC has unread.
@@ -2013,9 +2029,9 @@ module.exports = async function (fastify, opts) {
                   u1.display_name AS user1_name, c1.name AS user1_char_name, c1.clan AS user1_clan,
                   u2.display_name AS user2_name, c2.name AS user2_char_name, c2.clan AS user2_clan
              FROM (SELECT LEAST(sender_id, recipient_id) AS user1_id, GREATEST(sender_id, recipient_id) AS user2_id,
-                          MAX(created_at) AS last_at, MAX(id) AS last_id, SUM(read_at IS NULL) AS unread
-                     FROM chat_messages GROUP BY user1_id, user2_id) t
-             JOIN chat_messages m ON m.id = t.last_id
+                          MAX(created_at) AS last_at, MAX(id) AS last_id, SUM(read_at IS NULL AND NOT ${isDeleted('d')}) AS unread
+                     FROM ${ever('chat_messages', 'd')} WHERE ${newest('chat_messages', 'd')} GROUP BY user1_id, user2_id) t
+             JOIN ${ever('chat_messages', 'm')} ON m.id = t.last_id AND ${newest('chat_messages', 'm')}
              JOIN users u1 ON u1.id = t.user1_id
              JOIN users u2 ON u2.id = t.user2_id
              -- An archive account (retired character, migration 0075) wears its character,
@@ -2038,26 +2054,27 @@ module.exports = async function (fastify, opts) {
   fastify.get('/api/admin/chat/history/:user1/:user2', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
     try {
       const a = Number(req.params.user1), b = Number(req.params.user2);
-      const w = await historyWindow(pool, 'chat_messages', 'm', req.query);
+      const w = await historyWindow(pool, 'chat_messages', 'm', req.query, { everDeleted: true });
       const [messages] = await pool.query(
         `SELECT * FROM (
            SELECT m.id, m.sender_id, COALESCE(CONVERT(ec.original USING utf8mb4), m.body) AS body, m.created_at,
-                  m.attachment_id, m.edited, m.read_at, m.delivered_at
-             FROM chat_messages m
+                  m.attachment_id, m.edited, m.read_at, m.delivered_at, ${deletedAt('m')}
+             FROM ${ever('chat_messages', 'm')}
              ${erasedBody('chat_messages', 'm')}
-            WHERE ((m.sender_id=? AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=?))${w.sql}
+            WHERE ((m.sender_id=? AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=?))
+              AND ${newest('chat_messages', 'm')}${w.sql}
             ${w.order}
          ) sub ORDER BY created_at ASC, id ASC`,
         [a, b, b, a, ...w.params]
       );
-      reply.send({ messages, has_more: w.hasMore(messages) });
+      reply.send({ messages: await addVersions(pool, 'chat_messages', messages), has_more: w.hasMore(messages) });
     } catch (e) {
       log.err('Admin DM history failed', { message: e.message });
       reply.status(500).send({ error: 'Failed to fetch messages' });
     }
   });
 
-  // The 40 newest messages containing the text, across DMs, NPC chats and groups.
+  // The 40 newest messages containing the text, across DMs, NPC chats and groups, deleted ones included.
   // ponytail: LIKE reads every message; a FULLTEXT index if it ever gets slow.
   fastify.get('/api/admin/chat/search', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
     try {
@@ -2065,33 +2082,33 @@ module.exports = async function (fastify, opts) {
       if (q.length < 2) return reply.send({ results: [] });
       const like = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
       const found = '(m.body LIKE ? OR CONVERT(ec.original USING utf8mb4) LIKE ?)';
-      const newest = 'ORDER BY m.created_at DESC, m.id DESC LIMIT 40';
-      const text = 'm.id, m.created_at, COALESCE(CONVERT(ec.original USING utf8mb4), m.body) AS body';
+      const latest = 'ORDER BY m.created_at DESC, m.id DESC LIMIT 40';
+      const text = `m.id, m.created_at, ${deletedAt('m')}, COALESCE(CONVERT(ec.original USING utf8mb4), m.body) AS body`;
       const [[direct], [npc], [group]] = await Promise.all([
         pool.query(
           `SELECT 'direct' AS mode, ${text}, m.sender_id, m.recipient_id,
                   COALESCE(cs.name, s.display_name) AS from_name, COALESCE(cr.name, r.display_name) AS to_name
-             FROM chat_messages m
+             FROM ${ever('chat_messages', 'm')}
              JOIN users s ON s.id = m.sender_id
              JOIN users r ON r.id = m.recipient_id
              LEFT JOIN characters cs ON cs.user_id = s.id OR cs.id = s.archived_character_id
              LEFT JOIN characters cr ON cr.user_id = r.id OR cr.id = r.archived_character_id
              ${erasedBody('chat_messages', 'm')}
-            WHERE ${found} ${newest}`, [like, like]),
+            WHERE ${found} AND ${newest('chat_messages', 'm')} ${latest}`, [like, like]),
         pool.query(
-          `SELECT 'npc' AS mode, m.id, m.created_at, m.body, m.npc_id, m.user_id,
+          `SELECT 'npc' AS mode, m.id, m.created_at, ${deletedAt('m')}, m.body, m.npc_id, m.user_id,
                   n.name AS npc_name, COALESCE(c.name, u.display_name) AS user_name
-             FROM npc_messages m
+             FROM ${ever('npc_messages', 'm')}
              LEFT JOIN npcs n ON n.id = m.npc_id
              LEFT JOIN users u ON u.id = m.user_id
              LEFT JOIN characters c ON c.user_id = u.id OR c.id = u.archived_character_id
-            WHERE m.body LIKE ? ${newest}`, [like]),
+            WHERE m.body LIKE ? AND ${newest('npc_messages', 'm')} ${latest}`, [like]),
         pool.query(
           `SELECT 'group' AS mode, ${text}, m.group_id, g.name AS group_name
-             FROM chat_group_messages m
-             JOIN chat_groups g ON g.id = m.group_id
+             FROM ${ever('chat_group_messages', 'm')}
+             JOIN ${ever('chat_groups', 'g')} ON g.id = m.group_id AND ${newest('chat_groups', 'g')}
              ${erasedBody('chat_group_messages', 'm')}
-            WHERE ${found} ${newest}`, [like, like]),
+            WHERE ${found} AND ${newest('chat_group_messages', 'm')} ${latest}`, [like, like]),
       ]);
       const results = [...direct, ...npc, ...group].sort((x, y) => new Date(y.created_at) - new Date(x.created_at)).slice(0, 40);
       reply.send({ results });

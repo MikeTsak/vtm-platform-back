@@ -60,6 +60,13 @@ const CONTENT = [
 // Columns holding an image address; archiveImages keeps their files.
 const URL_COLUMNS = ['avatar_url', 'avatar_url_thumb', 'image_url', 'data_url', 'media_url'];
 const CDN_HOST = 'img.miketsak.gr'; // utils/cdnMedia.js deleteCdnAsset deletes only these
+// Rows a person deleted before asking are out of the live tables, but their image
+// files are still on the CDN (row history, migrations 0051 and 0112): those go too.
+const DELETED_IMAGES = [
+  ['rumors', 'author_id', 'accounts', ['media_url']],
+  ['news_entries', 'author_id', 'accounts', ['media_url']],
+  ['retainers', 'character_id', 'chars', ['avatar_url', 'avatar_url_thumb']],
+];
 // Copies others forwarded ("Forwarded from Marcus", services/chatForward.js)
 // keep no source id: matched by the label and the very same text.
 const FORWARD_TABLES = ['chat_messages', 'chat_group_messages', 'npc_messages'];
@@ -114,6 +121,18 @@ async function eraseUser(conn, userId) {
   for (const [table, key, owner, by, cols] of CONTENT) {
     const ids = by === 'chars' ? charIds : accounts;
     if (ids.length) rows += await blank(conn, userId, table, key, `\`${owner}\` IN (?)`, [ids], cols);
+  }
+  // Their addresses go where archiveImages looks; the rows themselves are history already.
+  for (const [table, owner, by, cols] of DELETED_IMAGES) {
+    const ids = by === 'chars' ? charIds : accounts;
+    for (const col of ids.length ? cols : []) {
+      await conn.query(
+        `INSERT INTO erased_content (user_id, source_table, source_id, source_column, original)
+         SELECT DISTINCT ?, ?, h.id, ?, h.\`${col}\` FROM \`${table}\` FOR SYSTEM_TIME ALL AS h
+          WHERE h.\`${owner}\` IN (?) AND h.\`${col}\` IS NOT NULL AND NOT EXISTS (SELECT 1 FROM \`${table}\` live WHERE live.id = h.id)`,
+        [userId, table, col, ids]
+      );
+    }
   }
   const [texts] = await conn.query(
     `SELECT DISTINCT CONVERT(original USING utf8mb4) AS t FROM erased_content

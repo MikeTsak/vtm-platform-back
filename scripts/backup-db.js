@@ -70,10 +70,6 @@ function sqlValue(v) {
   if (v === null || v === undefined) return 'NULL';
   if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';
   if (typeof v === 'boolean') return v ? '1' : '0';
-  if (v instanceof Date) {
-    const p = (n) => String(n).padStart(2, '0');
-    return `'${v.getFullYear()}-${p(v.getMonth() + 1)}-${p(v.getDate())} ${p(v.getHours())}:${p(v.getMinutes())}:${p(v.getSeconds())}'`;
-  }
   if (Buffer.isBuffer(v)) return `X'${v.toString('hex')}'`;
   if (typeof v === 'object') return escapeString(JSON.stringify(v));
   return escapeString(String(v));
@@ -130,9 +126,14 @@ async function backup({ quiet = false, skipMedia = false, onProgress } = {}) {
     password: process.env.DB_PASS,
     database: dbName,
     charset: 'utf8mb4',
-    // Keep BLOBs as Buffers and dates as Date objects so sqlValue() can round-trip them
-    dateStrings: false,
+    // Dates stay the exact text the server sent. A JS Date would drop fractions of a second
+    // and move DATETIMEs that fall in the hour the spring clock change skips.
+    dateStrings: true,
   });
+  // TIMESTAMPs are sent in the session's time zone: read them in the UTC that the header below
+  // restores them in. Older backups, without the "timestamps: UTC" header line, hold
+  // Athens time (README, Backups).
+  await conn.query("SET SESSION time_zone = '+00:00'");
 
   const suffix = skipMedia ? '-nomedia' : '';
   const outFile = path.join(dir, `${dbName}-${stamp()}${suffix}.sql.gz`);
@@ -158,6 +159,7 @@ async function backup({ quiet = false, skipMedia = false, onProgress } = {}) {
     `-- Erebus Portal backup\n` +
     `-- database: ${dbName}\n` +
     `-- taken:    ${new Date().toISOString()}\n` +
+    `-- timestamps: UTC\n` +
     `-- restore:  import this file in phpMyAdmin, or\n` +
     `--           gunzip -c <file> | mysql -u USER -p ${dbName}\n` +
     (skipMedia

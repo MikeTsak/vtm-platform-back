@@ -137,6 +137,16 @@ beforeAll(async () => {
     "INSERT INTO boons (from_name, to_name, boon_level, level, status, date_incurred, description) VALUES ('Velkaris', 'Livia', 'Minor', 'minor', 'Owed', CURDATE(), 'a favor at Elysium')"
   );
 
+  // Deleted before they asked: out of the live tables, image files still on the CDN.
+  const gone = [
+    ['news_entries', "INSERT INTO news_entries (author_id, type, title, body, media_url) VALUES (?, 'news', 'zqx-gone', 'zqx-gone', 'https://img.miketsak.gr/uploads/zqx-gonenews.webp')", player.user.id],
+    ['retainers', "INSERT INTO retainers (character_id, name, tier, xp, avatar_url) VALUES (?, 'Ghoul', 1, 0, 'https://img.miketsak.gr/uploads/zqx-goneretainer.webp')", erased.char],
+  ];
+  for (const [table, sql, owner] of gone) {
+    const [r] = await pool.query(sql, [owner]);
+    await pool.query(`DELETE FROM ${table} WHERE id = ?`, [r.insertId]);
+  }
+
   const erase = await app.inject({
     method: 'POST', url: `/api/admin/users/${player.user.id}/erase`, headers: { cookie: admin.cookie }, payload: { confirm_email: player.email },
   });
@@ -262,7 +272,7 @@ describe('after an erasure', () => {
     expect(media.statusCode).toBe(404);
     expect(media.headers.location).toBeUndefined();
     expect(deleted.filter((f) => f.startsWith('zqx')).sort()).toEqual(
-      ['zqx-chatphoto.webp', 'zqx-face.webp', 'zqx-facethumb.webp', 'zqx-newsimg.webp', 'zqx-portrait.webp', 'zqx-retainer.webp', 'zqx-rumorimg.webp']
+      ['zqx-chatphoto.webp', 'zqx-face.webp', 'zqx-facethumb.webp', 'zqx-gonenews.webp', 'zqx-goneretainer.webp', 'zqx-newsimg.webp', 'zqx-portrait.webp', 'zqx-retainer.webp', 'zqx-rumorimg.webp']
     );
     expect(deleted.some((f) => f.startsWith('kvw'))).toBe(false);
   });
@@ -275,7 +285,7 @@ describe('after an erasure', () => {
       'zqx-roll', 'zqx-gift', 'Velkaris',
     ]));
     const files = items.filter((i) => i.source_column.endsWith(':file'));
-    expect(files).toHaveLength(7);
+    expect(files).toHaveLength(9);
     const file = await get(admin, `/api/admin/erased-content/${files[0].id}/file`);
     expect(file.statusCode).toBe(200);
     expect(file.headers['content-type']).toBe('image/jpeg');

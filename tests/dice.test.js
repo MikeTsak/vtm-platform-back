@@ -234,6 +234,8 @@ describe('migration 0043: live_session_rolls merged into dice_rolls', () => {
     await pool.query('DELETE FROM dice_rolls');
     await pool.query('DELETE FROM live_session_rolls'); // not reset between test runs
     // Production's dice_rolls predates is_hidden and the new columns: start from that layout.
+    // It had no row history either (migration 0112), and a table with one refuses these ALTERs.
+    await pool.query('ALTER TABLE dice_rolls DROP SYSTEM VERSIONING').catch(() => {});
     await pool.query('ALTER TABLE dice_rolls ROW_FORMAT=DYNAMIC');
     const [existingKeys] = await pool.query("SHOW INDEX FROM dice_rolls WHERE Key_name = 'idx_dice_rolls_session'");
     if (existingKeys.length) await pool.query('ALTER TABLE dice_rolls DROP KEY idx_dice_rolls_session');
@@ -261,5 +263,6 @@ describe('migration 0043: live_session_rolls merged into dice_rolls', () => {
     await migration.up(pool); // running again changes nothing
     const [[{ n }]] = await pool.query('SELECT COUNT(*) AS n FROM dice_rolls');
     expect(n).toBe(3);
+    await pool.query('ALTER TABLE dice_rolls ADD SYSTEM VERSIONING');
   });
 });

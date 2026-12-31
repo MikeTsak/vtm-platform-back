@@ -4,10 +4,9 @@
 const { runPurchase, PurchaseError } = require('../utils/xpPurchase');
 const { parseSheet } = require('../utils/sheet');
 const { validateSheetDates } = require('../utils/sheetDates');
-const { deleteCdnAsset } = require('../utils/cdnMedia');
 
 module.exports = async function (fastify, opts) {
-  const { pool, log, authRequired, requireAdmin, imageClient } = opts;
+  const { pool, log, authRequired, requireAdmin } = opts;
 
   // List NPCs (admin) — single canonical route
   fastify.get('/api/admin/npcs', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
@@ -82,10 +81,8 @@ module.exports = async function (fastify, opts) {
 
   // Delete NPC
   fastify.delete('/api/admin/npcs/:id', { preHandler: [authRequired, requireAdmin] }, async (req, reply) => {
-    const [[existing]] = await pool.query('SELECT avatar_url, avatar_url_thumb FROM npcs WHERE id=?', [req.params.id]);
+    // Row history keeps what is deleted (0051), so its image stays on the image host too.
     await pool.query('DELETE FROM npcs WHERE id=?', [req.params.id]);
-    if (existing?.avatar_url) deleteCdnAsset(imageClient, existing.avatar_url, log);
-    if (existing?.avatar_url_thumb) deleteCdnAsset(imageClient, existing.avatar_url_thumb, log);
     reply.send({ ok: true });
   });
 
